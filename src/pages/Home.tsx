@@ -57,23 +57,46 @@ export function HomePage() {
   const data = storefront.data;
   const featuredSet = data?.featured[0];
 
+  // Hero content is managed in Admin → Homepage (CMS): the picture can be
+  // replaced or hidden, and every line of text edited, without code.
+  const settings = data?.settings ?? {};
+  const heroVisible = settings["hero_visible"] !== "false";
+  const heroKey =
+    settings["hero_image_key"] && IMAGES[settings["hero_image_key"]]
+      ? settings["hero_image_key"]
+      : "hero";
+  const heroEyebrow = settings["hero_eyebrow"] || "The New Collection";
+  const heroTitleTop = settings["hero_title_top"] || "Elegance in";
+  const heroTitleAccent = settings["hero_title_accent"] || "Detail.";
+  const heroSubtitle =
+    settings["hero_subtitle"] ||
+    "Hand-finished artificial jewellery in warm champagne gold — necklaces, earrings, rings and sets designed to be worn, loved and kept. Delivered across Pakistan, payable on delivery.";
+  const heroCaptionKicker = settings["hero_caption_kicker"] || "As worn";
+  const heroCaption = settings["hero_caption"] || "The Layered Gold Edit";
+
   return (
     <main>
       {/* ---------------------------------------------------------- hero */}
-      <section className="mx-auto grid max-w-7xl items-center gap-8 px-4 pb-16 pt-8 sm:px-6 lg:grid-cols-2 lg:gap-14 lg:pt-14">
-        <div className="order-2 lg:order-1">
-          <Eyebrow>The New Collection</Eyebrow>
+      <section
+        className={`mx-auto grid max-w-7xl items-center gap-8 px-4 pb-16 pt-8 sm:px-6 lg:gap-14 lg:pt-14 ${
+          heroVisible ? "lg:grid-cols-2" : ""
+        }`}
+      >
+        <div className={`order-2 lg:order-1 ${heroVisible ? "" : "mx-auto max-w-2xl text-center"}`}>
+          <Eyebrow>{heroEyebrow}</Eyebrow>
           <h1 className="font-display mt-4 text-5xl font-medium leading-[1.05] text-[#29251f] sm:text-6xl lg:text-7xl">
-            Elegance in
+            {heroTitleTop}
             <br />
-            Every <em className="text-[#a98850]">Detail.</em>
+            Every <em className="text-[#a98850]">{heroTitleAccent}</em>
           </h1>
-          <p className="mt-5 max-w-md text-base font-light leading-relaxed text-[#81796e] sm:text-lg">
-            Hand-finished artificial jewellery in warm champagne gold —
-            necklaces, earrings, rings and sets designed to be worn, loved and
-            kept. Delivered across Pakistan, payable on delivery.
+          <p
+            className={`mt-5 text-base font-light leading-relaxed text-[#81796e] sm:text-lg ${
+              heroVisible ? "max-w-md" : "mx-auto max-w-xl"
+            }`}
+          >
+            {heroSubtitle}
           </p>
-          <div className="mt-8 flex flex-wrap gap-3">
+          <div className={`mt-8 flex flex-wrap gap-3 ${heroVisible ? "" : "justify-center"}`}>
             <button
               type="button"
               onClick={() => navigate({ name: "shop" })}
@@ -89,7 +112,7 @@ export function HomePage() {
               Bridal Sets
             </button>
           </div>
-          <dl className="mt-10 flex gap-8 border-t border-[#e8e2d8] pt-6 text-left">
+          <dl className={`mt-10 flex gap-8 border-t border-[#e8e2d8] pt-6 text-left ${heroVisible ? "" : "justify-center text-center"}`}>
             <div>
               <dt className="sr-only">Delivery</dt>
               <dd className="font-display text-xl font-medium">2–4 days</dd>
@@ -107,17 +130,19 @@ export function HomePage() {
             </div>
           </dl>
         </div>
-        <div className="relative order-1 lg:order-2">
-          <img
-            src={IMAGES["hero"]}
-            alt="Model wearing layered gold jewellery — chain necklace, stacked rings and ear cuff"
-            className="aspect-[4/5] w-full object-cover sm:aspect-[5/5]"
-          />
-          <div className="absolute bottom-4 left-4 bg-[#faf8f4]/95 px-4 py-3 backdrop-blur">
-            <p className="text-[10px] uppercase tracking-[0.22em] text-[#a98850]">As worn</p>
-            <p className="font-display text-lg font-medium leading-tight">The Layered Gold Edit</p>
+        {heroVisible && (
+          <div className="relative order-1 lg:order-2">
+            <img
+              src={IMAGES[heroKey]}
+              alt="Model wearing layered gold jewellery — chain necklace, stacked rings and ear cuff"
+              className="aspect-[4/5] w-full object-cover sm:aspect-[5/5]"
+            />
+            <div className="absolute bottom-4 left-4 bg-[#faf8f4]/95 px-4 py-3 backdrop-blur">
+              <p className="text-[10px] uppercase tracking-[0.22em] text-[#a98850]">{heroCaptionKicker}</p>
+              <p className="font-display text-lg font-medium leading-tight">{heroCaption}</p>
+            </div>
           </div>
-        </div>
+        )}
       </section>
 
       {/* ---------------------------------------------------- trust strip */}

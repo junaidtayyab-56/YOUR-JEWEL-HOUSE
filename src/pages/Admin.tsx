@@ -32,6 +32,7 @@ Eye,
 EyeOff,
 FolderTree,
 Gem,
+Image as ImageIcon,
 Inbox,
 LayoutDashboard,
 LogOut,
@@ -56,6 +57,7 @@ import {
 CategoriesSection,
 CouponsSection,
 CustomersSection,
+HomepageSection,
 InboxSection,
 OrdersSection,
 ProductsSection,
@@ -287,6 +289,7 @@ export function AdminLoginPage() {
 
 const NAV_ITEMS: Array<{ section: AdminSection; label: string; icon: typeof LayoutDashboard }> = [
   { section: "overview", label: "Overview", icon: LayoutDashboard },
+  { section: "homepage", label: "Homepage", icon: ImageIcon },
   { section: "products", label: "Products", icon: Gem },
   { section: "categories", label: "Categories", icon: FolderTree },
   { section: "orders", label: "Orders", icon: ShoppingBag },
@@ -444,6 +447,7 @@ export function AdminShell({ section }: { section: AdminSection }) {
         </header>
         <main className="mx-auto max-w-6xl px-4 py-7 sm:px-6">
           {section === "overview" && <OverviewSection token={token} />}
+          {section === "homepage" && <HomepageSection token={token} />}
           {section === "products" && <ProductsSection token={token} />}
           {section === "categories" && <CategoriesSection token={token} />}
           {section === "orders" && <OrdersSection token={token} />}

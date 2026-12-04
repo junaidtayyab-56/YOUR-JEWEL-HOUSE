@@ -881,6 +881,220 @@ export function InboxSection({ token }: { token: string }) {
   );
 }
 
+// ------------------------------------------------------------ HOMEPAGE (CMS)
+
+const HERO_DEFAULTS: Record<string, string> = {
+  hero_image_key: "hero",
+  hero_visible: "true",
+  hero_eyebrow: "The New Collection",
+  hero_title_top: "Elegance in",
+  hero_title_accent: "Detail.",
+  hero_subtitle:
+    "Hand-finished artificial jewellery in warm champagne gold — necklaces, earrings, rings and sets designed to be worn, loved and kept. Delivered across Pakistan, payable on delivery.",
+  hero_caption_kicker: "As worn",
+  hero_caption: "The Layered Gold Edit",
+};
+
+export function HomepageSection({ token }: { token: string }) {
+  const queryClient = useQueryClient();
+  const settings = useQuery({
+    queryKey: ["admin-settings", token],
+    queryFn: () => api.adminGetSettings({ token }),
+  });
+  const [form, setForm] = useState<Record<string, string> | null>(null);
+  const [msg, setMsg] = useState<string | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const values: Record<string, string> = {
+    ...HERO_DEFAULTS,
+    ...(settings.data?.settings ?? {}),
+    ...(form ?? {}),
+  };
+  const set = (k: string, v: string) => setForm({ ...values, [k]: v });
+  const heroVisible = values["hero_visible"] !== "false";
+  const heroKey = values["hero_image_key"] || "hero";
+
+  const save = useMutation({
+    mutationFn: () =>
+      api.adminUpdateSettings({
+        token,
+        settings: {
+          hero_image_key: values["hero_image_key"] ?? "hero",
+          hero_visible: values["hero_visible"] ?? "true",
+          hero_eyebrow: values["hero_eyebrow"] ?? "",
+          hero_title_top: values["hero_title_top"] ?? "",
+          hero_title_accent: values["hero_title_accent"] ?? "",
+          hero_subtitle: values["hero_subtitle"] ?? "",
+          hero_caption_kicker: values["hero_caption_kicker"] ?? "",
+          hero_caption: values["hero_caption"] ?? "",
+        },
+      }),
+    onSuccess: () => {
+      setMsg("Homepage saved — the hero on your storefront now uses these settings.");
+      void queryClient.invalidateQueries({ queryKey: ["storefront"] });
+      void queryClient.invalidateQueries({ queryKey: ["admin-settings"] });
+    },
+    onError: (err) =>
+      setError(err instanceof Error ? err.message : "Could not save the homepage."),
+  });
+
+  return (
+    <div className="grid gap-6 xl:grid-cols-[1fr_380px]">
+      <div className="space-y-6">
+        <Panel title="Hero picture — landing page">
+          {settings.isPending ? (
+            <p className="font-light text-[#81796e]">Loading homepage settings…</p>
+          ) : (
+            <>
+              <label className="flex cursor-pointer items-center gap-3 text-sm">
+                <input
+                  type="checkbox"
+                  checked={heroVisible}
+                  onChange={(e) => set("hero_visible", e.target.checked ? "true" : "false")}
+                  className="h-5 w-5 accent-[#c5a46d]"
+                />
+                Show the hero picture on the landing page
+              </label>
+              <p className="mt-2 text-xs font-light text-[#81796e]">
+                Turn it off to remove the picture completely — the heading and
+                buttons stay. Turn it back on any time.
+              </p>
+              <div className="mt-5">
+                <span className={aLabel}>Choose the hero picture</span>
+                <div className="mt-2 grid grid-cols-3 gap-2 sm:grid-cols-4">
+                  {IMAGE_KEYS.map((key) => {
+                    const selected = heroKey === key;
+                    return (
+                      <button
+                        key={key}
+                        type="button"
+                        aria-label={`Use ${key} as the hero picture`}
+                        aria-pressed={selected}
+                        onClick={() => set("hero_image_key", key)}
+                        className={`relative overflow-hidden ring-2 ring-offset-2 ring-offset-white ${
+                          selected ? "ring-[#c5a46d]" : "ring-transparent hover:ring-[#e8e2d8]"
+                        }`}
+                      >
+                        <img src={IMAGES[key]} alt="" className="aspect-[4/5] w-full object-cover" />
+                        {selected && (
+                          <span className="absolute right-1.5 top-1.5 flex h-5 w-5 items-center justify-center rounded-full bg-[#c5a46d] text-white">
+                            <CheckCircle2 size={13} />
+                          </span>
+                        )}
+                        <span className="absolute inset-x-0 bottom-0 bg-[#29251f]/70 px-1 py-0.5 text-center text-[9px] uppercase tracking-[0.1em] text-white">
+                          {key}
+                        </span>
+                      </button>
+                    );
+                  })}
+                </div>
+                <p className="mt-2 text-xs font-light text-[#81796e]">
+                  Pick any photo from the store's picture library. Portrait
+                  photos (4:5) look best in the hero space.
+                </p>
+              </div>
+              <div className="mt-5">
+                <button
+                  type="button"
+                  disabled={save.isPending}
+                  onClick={() => {
+                    setError(null);
+                    setMsg(null);
+                    save.mutate();
+                  }}
+                  className={aBtn}
+                >
+                  {save.isPending ? "Saving…" : "Save picture choice"}
+                </button>
+              </div>
+            </>
+          )}
+        </Panel>
+
+        <Panel title="Hero text">
+          <form
+            onSubmit={(e: FormEvent) => {
+              e.preventDefault();
+              setError(null);
+              setMsg(null);
+              save.mutate();
+            }}
+            className="grid gap-4 sm:grid-cols-2"
+          >
+            <div>
+              <label htmlFor="hero-eyebrow" className={aLabel}>Small line above the heading</label>
+              <input id="hero-eyebrow" value={values["hero_eyebrow"] ?? ""} onChange={(e) => set("hero_eyebrow", e.target.value)} className={aInput} />
+            </div>
+            <div>
+              <label htmlFor="hero-caption-kicker" className={aLabel}>Picture caption — small line</label>
+              <input id="hero-caption-kicker" value={values["hero_caption_kicker"] ?? ""} onChange={(e) => set("hero_caption_kicker", e.target.value)} className={aInput} />
+            </div>
+            <div>
+              <label htmlFor="hero-title-top" className={aLabel}>Heading — first line</label>
+              <input id="hero-title-top" value={values["hero_title_top"] ?? ""} onChange={(e) => set("hero_title_top", e.target.value)} className={aInput} />
+            </div>
+            <div>
+              <label htmlFor="hero-title-accent" className={aLabel}>Heading — gold word (after “Every”)</label>
+              <input id="hero-title-accent" value={values["hero_title_accent"] ?? ""} onChange={(e) => set("hero_title_accent", e.target.value)} className={aInput} />
+            </div>
+            <div>
+              <label htmlFor="hero-caption" className={aLabel}>Picture caption — main line</label>
+              <input id="hero-caption" value={values["hero_caption"] ?? ""} onChange={(e) => set("hero_caption", e.target.value)} className={aInput} />
+            </div>
+            <div className="sm:col-span-2">
+              <label htmlFor="hero-subtitle" className={aLabel}>Paragraph under the heading</label>
+              <textarea id="hero-subtitle" rows={3} value={values["hero_subtitle"] ?? ""} onChange={(e) => set("hero_subtitle", e.target.value)} className="w-full border border-[#e8e2d8] bg-white px-3 py-2.5 text-sm outline-none focus:border-[#c5a46d]" />
+            </div>
+            <div className="sm:col-span-2"><AError message={error} /></div>
+            {msg && (
+              <p role="status" className="flex items-center gap-2 text-sm text-[#4c6b4f] sm:col-span-2">
+                <CheckCircle2 size={15} /> {msg}
+              </p>
+            )}
+            <div className="sm:col-span-2">
+              <button type="submit" disabled={save.isPending} className={aBtn}>
+                {save.isPending ? "Saving…" : "Save homepage"}
+              </button>
+            </div>
+          </form>
+        </Panel>
+      </div>
+
+      <Panel title="Live preview">
+        <div className="border border-[#e8e2d8] bg-[#faf8f4] p-4">
+          <p className="text-[10px] font-medium uppercase tracking-[0.28em] text-[#a98850]">
+            {values["hero_eyebrow"]}
+          </p>
+          <p className="font-display mt-2 text-3xl font-medium leading-[1.05] text-[#29251f]">
+            {values["hero_title_top"]}
+            <br />
+            Every <em className="text-[#a98850]">{values["hero_title_accent"]}</em>
+          </p>
+          <p className="mt-3 text-sm font-light leading-relaxed text-[#81796e]">
+            {values["hero_subtitle"]}
+          </p>
+          {heroVisible ? (
+            <div className="relative mt-4">
+              <img src={img(heroKey)} alt="" className="aspect-[4/5] w-full object-cover" />
+              <div className="absolute bottom-3 left-3 bg-[#faf8f4]/95 px-3 py-2">
+                <p className="text-[9px] uppercase tracking-[0.22em] text-[#a98850]">{values["hero_caption_kicker"]}</p>
+                <p className="font-display text-base font-medium leading-tight">{values["hero_caption"]}</p>
+              </div>
+            </div>
+          ) : (
+            <p className="mt-4 border border-dashed border-[#c5a46d] bg-white px-3 py-2.5 text-xs text-[#81796e]">
+              Hero picture is hidden — the landing page shows the text only.
+            </p>
+          )}
+        </div>
+        <p className="mt-3 text-xs font-light text-[#81796e]">
+          This is exactly what customers see at the top of the homepage after
+          you save.
+        </p>
+      </Panel>
+    </div>
+  );
+}
+
 // ------------------------------------------------------------ SETTINGS
 
 export function SettingsSection({ token }: { token: string }) {

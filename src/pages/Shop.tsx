@@ -29,6 +29,7 @@ Stars,
 import {
 effectivePrice,
 formatRs,
+normalizeCart,
 useStore,
 type Product,
 } from "../context/store";
@@ -157,6 +158,14 @@ export function ShopPage({
     setSearch(initialSearch ?? "");
     setSearchInput(initialSearch ?? "");
   }, [initialSearch]);
+  // Live search: filter as the customer types (short debounce), instead
+  // of only after pressing Enter.
+  useEffect(() => {
+    const t = window.setTimeout(() => {
+      setSearch(searchInput.trim());
+    }, 300);
+    return () => window.clearTimeout(t);
+  }, [searchInput]);
   useEffect(() => {
     setVisible(PAGE);
   }, [category, search, maxPrice, inStockOnly, sort]);
@@ -755,7 +764,10 @@ export function ProductPage({ slug }: { slug: string }) {
 }
 
 export function useCartProducts() {
-  const { cart } = useStore();
+  const { cart: rawCart } = useStore();
+  // Defensive merge: cart and checkout always price the same single line
+  // per product, even if an older saved bag held duplicates.
+  const cart = useMemo(() => normalizeCart(rawCart), [rawCart]);
   const ids = useMemo(() => cart.map((l) => l.productId), [cart]);
   const query = useQuery({
     queryKey: ["cart-products", ids],

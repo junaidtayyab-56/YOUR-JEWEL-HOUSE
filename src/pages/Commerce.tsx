@@ -1,6 +1,6 @@
 // Cart, wishlist, checkout and order confirmation.
 
-import { useState, type FormEvent, type ReactNode } from "react";
+import { useEffect, useState, type FormEvent, type ReactNode } from "react";
 import { useMutation, useQuery } from "@tanstack/react-query";
 import {
 ArrowRight,
@@ -12,6 +12,7 @@ Lock,
 Minus,
 Plus,
 ShoppingBag,
+Tag,
 Trash2,
 Truck,
 } from "lucide-react";
@@ -92,10 +93,67 @@ function EmptyState({
   );
 }
 
+// ------------------------------------------------------- available offers
+
+// Customers discover coupons here — on the bag and at checkout — instead
+// of only the admin knowing the codes. Tapping one applies it.
+export function AvailableCoupons({
+  onUse,
+  actionLabel,
+}: {
+  onUse: (code: string) => void;
+  actionLabel: string;
+}) {
+  const coupons = useQuery({
+    queryKey: ["active-coupons"],
+    queryFn: () => api.listActiveCoupons({}),
+  });
+  const list = coupons.data?.coupons ?? [];
+  if (list.length === 0) return null;
+  return (
+    <div className="border border-[#c5a46d]/60 bg-[#faf6ee] p-4">
+      <p className="flex items-center gap-2 text-[11px] font-semibold uppercase tracking-[0.2em] text-[#a98850]">
+        <Tag size={14} /> Available offers
+      </p>
+      <ul className="mt-3 space-y-3">
+        {list.map((c) => (
+          <li key={c.code} className="flex items-center justify-between gap-3">
+            <div className="min-w-0">
+              <p className="text-sm">
+                <span className="border border-dashed border-[#c5a46d] bg-white px-2 py-0.5 font-semibold tracking-[0.08em]">
+                  {c.code}
+                </span>{" "}
+                <span className="font-medium">
+                  {c.discountType === "percent"
+                    ? `${c.discountValue}% off`
+                    : `${formatRs(c.discountValue)} off`}
+                </span>
+              </p>
+              <p className="mt-1 text-xs font-light text-[#81796e]">
+                {c.description}
+                {c.minSubtotal > 0
+                  ? ` · on orders over ${formatRs(c.minSubtotal)}`
+                  : ""}
+              </p>
+            </div>
+            <button
+              type="button"
+              onClick={() => onUse(c.code)}
+              className="shrink-0 bg-[#29251f] px-3.5 py-2 text-[10px] font-semibold uppercase tracking-[0.16em] text-[#faf8f4] transition hover:bg-[#c5a46d]"
+            >
+              {actionLabel}
+            </button>
+          </li>
+        ))}
+      </ul>
+    </div>
+  );
+}
+
 // -------------------------------------------------------------------- cart
 
 export function CartPage() {
-  const { navigate, removeFromCart } = useStore();
+  const { navigate, removeFromCart, setPendingCoupon } = useStore();
   const { lines, subtotal, isPending } = useCartProducts();
   const storefront = useQuery({
     queryKey: ["storefront"],
@@ -195,7 +253,15 @@ export function CartPage() {
           ))}
         </ul>
 
-        <aside className="h-fit border border-[#e8e2d8] bg-white p-6">
+        <aside className="h-fit space-y-4">
+          <AvailableCoupons
+            actionLabel="Use at checkout"
+            onUse={(code) => {
+              setPendingCoupon(code);
+              navigate({ name: "checkout" });
+            }}
+          />
+          <div className="border border-[#e8e2d8] bg-white p-6">
           <h2 className="font-display text-2xl font-medium">Order Summary</h2>
           <dl className="mt-5 space-y-3 text-sm">
             <div className="flex justify-between">
@@ -231,6 +297,7 @@ export function CartPage() {
           >
             Continue shopping
           </button>
+          </div>
         </aside>
       </div>
     </main>
@@ -312,7 +379,8 @@ const labelCls =
   "mb-1.5 block text-xs font-medium uppercase tracking-[0.14em] text-[#81796e]";
 
 export function CheckoutPage() {
-  const { navigate, token, customer, clearCart } = useStore();
+  const { navigate, token, customer, clearCart, pendingCoupon, setPendingCoupon } =
+    useStore();
   const { lines, subtotal } = useCartProducts();
   const storefront = useQuery({
     queryKey: ["storefront"],
@@ -363,8 +431,8 @@ export function CheckoutPage() {
   const total = subtotal - discount + delivery;
 
   const couponMutation = useMutation({
-    mutationFn: () =>
-      api.validateCoupon({ code: couponInput.trim(), subtotal }),
+    mutationFn: (code: string) =>
+      api.validateCoupon({ code: code.trim(), subtotal }),
     onSuccess: (res) => {
       setApplied({ code: res.code, discount: res.discount, deliveryFee: res.deliveryFee });
       setCouponMsg(`${res.code} applied — ${res.description}.`);
@@ -402,6 +470,17 @@ export function CheckoutPage() {
         err instanceof Error ? err.message : "Your order could not be placed. Please try again.",
       ),
   });
+
+  // A coupon chosen on the bag page ("Use at checkout") is applied here
+  // automatically as soon as the bag has loaded.
+  useEffect(() => {
+    if (pendingCoupon && lines.length > 0 && subtotal > 0 && !applied) {
+      setCouponInput(pendingCoupon);
+      couponMutation.mutate(pendingCoupon);
+      setPendingCoupon("");
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [pendingCoupon, lines.length, subtotal]);
 
   const submit = (e: FormEvent) => {
     e.preventDefault();
@@ -534,7 +613,14 @@ export function CheckoutPage() {
           </ul>
 
           <div className="mt-6 border-t border-[#e8e2d8] pt-5">
-            <label htmlFor="coupon" className={labelCls}>Coupon code</label>
+            <AvailableCoupons
+              actionLabel="Apply"
+              onUse={(code) => {
+                setCouponInput(code);
+                couponMutation.mutate(code);
+              }}
+            />
+            <label htmlFor="coupon" className={`${labelCls} mt-5`}>Coupon code</label>
             <div className="flex gap-2">
               <input
                 id="coupon"
@@ -547,7 +633,7 @@ export function CheckoutPage() {
               <button
                 type="button"
                 disabled={couponMutation.isPending || !couponInput.trim()}
-                onClick={() => couponMutation.mutate()}
+                onClick={() => couponMutation.mutate(couponInput.trim())}
                 className="h-11 shrink-0 border border-[#29251f] px-4 text-[11px] font-semibold uppercase tracking-[0.16em] transition hover:bg-[#29251f] hover:text-[#faf8f4] disabled:opacity-50"
               >
                 Apply
