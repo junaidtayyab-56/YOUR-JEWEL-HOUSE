@@ -25,6 +25,7 @@ export type Category = ApiResponse<typeof api, "getStorefront">["categories"][nu
 
 export type AdminSection =
   | "overview"
+  | "homepage"
   | "products"
   | "categories"
   | "orders"
@@ -78,6 +79,8 @@ interface StoreValue {
   signOut: () => Promise<void>;
   cart: CartLine[];
   cartCount: number;
+  pendingCoupon: string;
+  setPendingCoupon: (code: string) => void;
   addToCart: (productId: number, qty?: number) => void;
   setQty: (productId: number, qty: number) => void;
   removeFromCart: (productId: number) => void;
@@ -99,11 +102,28 @@ function read<T>(key: string, fallback: T): T {
   }
 }
 
+// A saved bag must never hold two lines for the same product: duplicate
+// lines made the cart show double the real price while checkout (which
+// merges server-side) showed the correct one. Merge on load, always.
+export function normalizeCart(lines: CartLine[]): CartLine[] {
+  const merged = new Map<number, number>();
+  for (const l of lines) {
+    if (!l || typeof l.productId !== "number" || typeof l.qty !== "number") continue;
+    merged.set(l.productId, Math.min(20, (merged.get(l.productId) ?? 0) + l.qty));
+  }
+  return [...merged.entries()].map(([productId, qty]) => ({ productId, qty }));
+}
+
 export function StoreProvider({ children }: { children: ReactNode }) {
   const queryClient = useQueryClient();
   const [route, setRoute] = useState<Route>({ name: "home" });
   const [token, setToken] = useState<string>(() => read("yjh-token", ""));
-  const [cart, setCart] = useState<CartLine[]>(() => read("yjh-cart", []));
+  const [cart, setCart] = useState<CartLine[]>(() =>
+    normalizeCart(read<CartLine[]>("yjh-cart", [])),
+  );
+  const [pendingCoupon, setPendingCouponState] = useState<string>(() =>
+    read("yjh-coupon", ""),
+  );
   const [guestWishlist, setGuestWishlist] = useState<number[]>(() =>
     read("yjh-wishlist", []),
   );
@@ -130,6 +150,14 @@ export function StoreProvider({ children }: { children: ReactNode }) {
   useEffect(() => {
     localStorage.setItem("yjh-cart", JSON.stringify(cart));
   }, [cart]);
+  useEffect(() => {
+    if (pendingCoupon) localStorage.setItem("yjh-coupon", pendingCoupon);
+    else localStorage.removeItem("yjh-coupon");
+  }, [pendingCoupon]);
+
+  const setPendingCoupon = useCallback((code: string) => {
+    setPendingCouponState(code.trim().toUpperCase());
+  }, []);
   useEffect(() => {
     localStorage.setItem("yjh-wishlist", JSON.stringify(guestWishlist));
   }, [guestWishlist]);
@@ -276,6 +304,8 @@ export function StoreProvider({ children }: { children: ReactNode }) {
       signOut,
       cart,
       cartCount: cart.reduce((sum, l) => sum + l.qty, 0),
+      pendingCoupon,
+      setPendingCoupon,
       addToCart,
       setQty,
       removeFromCart,
@@ -293,6 +323,8 @@ export function StoreProvider({ children }: { children: ReactNode }) {
       signIn,
       signOut,
       cart,
+      pendingCoupon,
+      setPendingCoupon,
       addToCart,
       setQty,
       removeFromCart,
