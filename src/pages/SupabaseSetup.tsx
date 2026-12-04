@@ -125,6 +125,12 @@ export function SupabasePage() {
                       {readyCount} of {data?.tables.length ?? 13}
                     </dd>
                   </div>
+                  <div className="flex justify-between gap-4 border-b border-[#f1ede5] pb-2">
+                    <dt className="font-light text-[#81796e]">Atomic order placement</dt>
+                    <dd className="font-medium">
+                      {data?.placeOrderReady ? "Installed" : "Not installed yet"}
+                    </dd>
+                  </div>
                 </dl>
               </>
             )}

@@ -54,6 +54,7 @@ export function DeployPage() {
           </li>
           <li>In Supabase → Authentication → URL Configuration, add the Vercel URL to Site URL / Redirect URLs so password-reset emails return to the live site.</li>
           <li>If the Supabase tables do not exist yet, run <code>supabase/setup.sql</code> once in the SQL Editor.</li>
+          <li>Stock is enforced inside Supabase at order placement by the <code>place_order</code> function in <code>supabase/setup.sql</code> — it checks stock, deducts it and saves the order in one transaction, and refuses any order above stock. Re-run that file once whenever it changes; it only creates what is missing.</li>
         </ul>
         <p className="mt-4 flex items-start gap-2 text-sm font-light text-[#5c554b]">
           <CheckCircle2 size={17} className="mt-0.5 shrink-0 text-[#4c6b4f]" />
