@@ -26,6 +26,7 @@ export type Category = ApiResponse<typeof api, "getStorefront">["categories"][nu
 export type AdminSection =
   | "overview"
   | "homepage"
+  | "stories"
   | "products"
   | "categories"
   | "orders"
@@ -81,7 +82,7 @@ interface StoreValue {
   cartCount: number;
   pendingCoupon: string;
   setPendingCoupon: (code: string) => void;
-  addToCart: (productId: number, qty?: number) => void;
+  addToCart: (productId: number, qty?: number, maxStock?: number) => void;
   setQty: (productId: number, qty: number) => void;
   removeFromCart: (productId: number) => void;
   clearCart: () => void;
@@ -233,21 +234,41 @@ export function StoreProvider({ children }: { children: ReactNode }) {
   }, [token]);
 
   const addToCart = useCallback(
-    (productId: number, qty = 1) => {
+    (productId: number, qty = 1, maxStock?: number) => {
+      // Stock is a hard ceiling: the bag can never hold more of a piece
+      // than the store has. Callers that know the product pass its stock;
+      // the server re-validates everything again at checkout regardless.
+      const cap = Math.min(20, maxStock ?? 20);
+      if (maxStock !== undefined && maxStock <= 0) {
+        showToast("This piece is out of stock right now.");
+        return;
+      }
+      const existing = cart.find((l) => l.productId === productId);
+      if (existing && existing.qty >= cap) {
+        showToast(`Only ${cap} in stock — your bag already holds the maximum.`);
+        return;
+      }
+      const capped = existing
+        ? existing.qty + qty > cap
+        : qty > cap;
       setCart((prev) => {
         const line = prev.find((l) => l.productId === productId);
         if (line) {
           return prev.map((l) =>
             l.productId === productId
-              ? { ...l, qty: Math.min(20, l.qty + qty) }
+              ? { ...l, qty: Math.min(cap, l.qty + qty) }
               : l,
           );
         }
-        return [...prev, { productId, qty }];
+        return [...prev, { productId, qty: Math.min(cap, qty) }];
       });
-      showToast("Added to your bag");
+      showToast(
+        capped
+          ? `Added — only ${cap} in stock, so your bag holds all of them.`
+          : "Added to your bag",
+      );
     },
-    [showToast],
+    [cart, showToast],
   );
 
   const setQty = useCallback((productId: number, qty: number) => {
