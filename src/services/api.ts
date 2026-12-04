@@ -34,6 +34,7 @@ import type {
   Review,
   SessionCustomer,
   StorefrontCategory,
+  Story,
   Subscriber,
   SupabaseStatus,
 } from "../lib/types";
@@ -480,6 +481,53 @@ function pushOutbox(m: Omit<InboxMessage, "id" | "createdAt">) {
 
 // ============================================================ public API
 
+
+interface StoryRow {
+  id: string;
+  title: string;
+  caption: string;
+  media_type: string;
+  media_key: string;
+  media_url: string;
+  link_type: string;
+  link_slug: string;
+  is_published: boolean;
+  sort_order: number;
+  created_at: string;
+}
+
+function storyBlobKeyFromUrl(url: string): string | null {
+  const marker = "/story-media/";
+  const i = url.indexOf(marker);
+  return i >= 0 ? decodeURIComponent(url.slice(i + marker.length)) : null;
+}
+
+async function shapeStory(row: StoryRow): Promise<Story> {
+  let linkLabel = "";
+  if (row.link_type === "product" && row.link_slug) {
+    const catalog = await loadCatalog(true).catch(() => null);
+    linkLabel = catalog?.products.find((pr) => pr.slug === row.link_slug)?.name ?? row.link_slug;
+  } else if (row.link_type === "category" && row.link_slug) {
+    const catalog = await loadCatalog(true).catch(() => null);
+    linkLabel = catalog?.categories.find((c) => c.slug === row.link_slug)?.name ?? row.link_slug;
+  }
+  return {
+    id: num(row.id),
+    title: row.title,
+    caption: row.caption ?? "",
+    mediaType: row.media_type === "video" ? "video" : "image",
+    mediaKey: row.media_key ?? "",
+    mediaUrl: row.media_url ?? "",
+    mediaBlobKey: storyBlobKeyFromUrl(row.media_url ?? ""),
+    linkType: (["product", "category"].includes(row.link_type) ? row.link_type : "none") as Story["linkType"],
+    linkSlug: row.link_slug ?? "",
+    linkLabel,
+    isPublished: row.is_published,
+    sortOrder: row.sort_order ?? 0,
+    createdAt: row.created_at,
+  };
+}
+
 export const api = {
   // ---------------------------------------------------------- catalogue
 
@@ -907,11 +955,25 @@ export const api = {
       mergedQty.set(i.productId, (mergedQty.get(i.productId) ?? 0) + i.quantity);
     }
     const mergedItems = [...mergedQty.entries()].map(([productId, quantity]) => ({ productId, quantity }));
+
+    // Re-read the ordered products from Supabase RIGHT NOW. The
+    // cached catalogue snapshot the storefront renders from is never
+    // trusted at checkout — this fresh read is what the order is
+    // checked against before placement.
+    const productIds = mergedItems.map((i) => uuid(i.productId));
+    const { data: freshData, error: freshError } = await supabase
+      .from("products")
+      .select("*")
+      .in("id", productIds);
+    if (freshError) {
+      throw new Error("We could not check the latest stock just now. Please try again.");
+    }
+    const freshById = new Map(((freshData ?? []) as ProductRow[]).map((r) => [r.id, r]));
     const lines: Array<{ row: ProductRow; quantity: number; unitPrice: number }> = [];
     let subtotal = 0;
     for (const item of mergedItems) {
-      const row = catalog.products.find((p) => p.id === uuid(item.productId) && p.is_published);
-      if (!row) throw new Error("One of the items in your bag is no longer available.");
+      const row = freshById.get(uuid(item.productId));
+      if (!row || !row.is_published) throw new Error("One of the items in your bag is no longer available.");
       if (row.stock < item.quantity) {
         throw new Error(`Only ${row.stock} × ${row.name} left in stock. Please adjust your bag.`);
       }
@@ -930,6 +992,129 @@ export const api = {
     const deliveryFee = deliveryFor(settings, subtotal - discount);
     const total = subtotal - discount + deliveryFee;
     const orderNumber = `YJH-${Date.now().toString(36).toUpperCase()}`;
+    const imageKeyFor = (row: ProductRow): string =>
+      catalog.images
+        .filter((i) => i.product_id === row.id)
+        .sort((a, b) => a.sort_order - b.sort_order)[0]?.image_key ?? "";
+
+    // Place the order through the atomic place_order function in
+    // Supabase: it locks the product rows, re-checks every line
+    // against the LIVE stock, decrements that stock and inserts the
+    // order and its items in ONE transaction. If any line's quantity
+    // exceeds the stock on hand it refuses and rolls everything back
+    // — no order row, no items, no stock change. (The previous flow
+    // inserted the order first and decremented stock afterwards
+    // without ever checking the decrement's result; that is how an
+    // order above stock could be saved in Supabase as PLACED.)
+    const { data: rpcData, error: rpcError } = await supabase.rpc("place_order", {
+      p_order_number: orderNumber,
+      p_customer_id: me?.userId ?? null,
+      p_customer_name: args.fullName,
+      p_email: args.email,
+      p_phone: args.phone,
+      p_street: args.street,
+      p_city: args.city,
+      p_postal_code: args.postalCode ?? "",
+      p_instructions: args.instructions ?? "",
+      p_coupon_code: appliedCoupon ?? "",
+      p_discount: discount,
+      p_delivery_fee: deliveryFee,
+      p_items: lines.map((l) => ({
+        slug: l.row.slug,
+        quantity: l.quantity,
+        image_key: imageKeyFor(l.row),
+      })),
+    });
+    if (!rpcError && rpcData) {
+      const result = rpcData as {
+        order: OrderRow;
+        items: Array<{
+          product_id: string;
+          product_name: string;
+          image_key: string;
+          unit_price: number;
+          quantity: number;
+        }>;
+      };
+      const itemRows: OrderItemRow[] = result.items.map((i) => ({
+        order_id: result.order.id,
+        product_id: i.product_id,
+        product_name: i.product_name,
+        image_key: i.image_key,
+        unit_price: i.unit_price,
+        quantity: i.quantity,
+      }));
+      invalidateCatalog();
+      const shaped = shapeOrder(result.order, itemRows);
+      rememberOrder(shaped);
+      return { order: shaped };
+    }
+    const rpcMessage = rpcError?.message ?? "";
+    if (rpcMessage.includes("INSUFFICIENT_STOCK:")) {
+      // Refused by Supabase itself — nothing was saved.
+      const rest = rpcMessage.slice(rpcMessage.indexOf("INSUFFICIENT_STOCK:") + "INSUFFICIENT_STOCK:".length);
+      const sep = rest.indexOf(":");
+      const available = sep >= 0 ? Number(rest.slice(0, sep)) : NaN;
+      const name = sep >= 0 ? rest.slice(sep + 1).trim() : "";
+      throw new Error(
+        `Only ${Number.isFinite(available) ? available : 0} × ${name || "that piece"} left in stock. Please adjust your bag.`,
+      );
+    }
+    if (rpcMessage.includes("ITEM_UNAVAILABLE:")) {
+      throw new Error("One of the items in your bag is no longer available.");
+    }
+    const functionMissing =
+      rpcError?.code === "PGRST202" || rpcMessage.includes("Could not find the function");
+    if (!functionMissing) {
+      throw new Error(rpcMessage || "Could not save your order. Please try again.");
+    }
+
+    // Fallback, only while the updated setup SQL has not been re-run
+    // in this project (place_order not installed yet): when
+    // release_stock is available, RESERVE FIRST through
+    // decrement_stock — checking every result — and insert the order
+    // only once every line is reserved; a refused reservation
+    // releases the lines already taken and refuses the order
+    // outright. When it is not available, stock is left untouched
+    // and the fresh live read above is the gate.
+    // Reserving is only safe when it can be undone: probe
+    // release_stock first (quantity 0 changes nothing). If it is
+    // not installed either, stock is never touched in this fallback
+    // — the fresh live read above has already refused any line
+    // whose quantity exceeds the stock Supabase actually has.
+    const relProbe = await supabase.rpc("release_stock", {
+      p_slug: lines[0]?.row.slug ?? "",
+      p_qty: 0,
+    });
+    const canReserve = !relProbe.error;
+    const reserved: typeof lines = [];
+    let failedLine: (typeof lines)[number] | null = null;
+    if (canReserve) {
+      for (const l of lines) {
+        const r = await supabase.rpc("decrement_stock", { p_slug: l.row.slug, p_qty: l.quantity });
+        if (!r.error && r.data === true) {
+          reserved.push(l);
+          continue;
+        }
+        failedLine = l;
+        break;
+      }
+    }
+    const releaseReserved = async () => {
+      for (const l of reserved) {
+        await supabase.rpc("release_stock", { p_slug: l.row.slug, p_qty: l.quantity });
+      }
+    };
+    if (failedLine) {
+      await releaseReserved();
+      const { data: freshRow } = await supabase
+        .from("products")
+        .select("stock")
+        .eq("id", failedLine.row.id)
+        .maybeSingle();
+      const available = (freshRow as { stock: number } | null)?.stock ?? failedLine.row.stock;
+      throw new Error(`Only ${available} × ${failedLine.row.name} left in stock. Please adjust your bag.`);
+    }
     const { data: inserted, error } = await supabase
       .from("orders")
       .insert({
@@ -954,6 +1139,7 @@ export const api = {
       .select("*")
       .single();
     if (error || !inserted) {
+      await releaseReserved();
       throw new Error(error?.message ?? "Could not save your order. Please try again.");
     }
     const orderRow = inserted as OrderRow;
@@ -961,24 +1147,15 @@ export const api = {
       order_id: orderRow.id,
       product_id: l.row.id,
       product_name: l.row.name,
-      image_key:
-        catalog.images
-          .filter((i) => i.product_id === l.row.id)
-          .sort((a, b) => a.sort_order - b.sort_order)[0]?.image_key ?? "",
+      image_key: imageKeyFor(l.row),
       unit_price: l.unitPrice,
       quantity: l.quantity,
     }));
     const itemsInsert = await supabase.from("order_items").insert(itemRows);
     if (itemsInsert.error) {
-      throw new Error(`Order saved, but its items could not be recorded: ${itemsInsert.error.message}`);
-    }
-    // Decrement stock through the narrow SECURITY DEFINER function
-    // shipped in supabase/setup.sql: catalogue writes are admin-only
-    // under RLS, so a direct update would be refused for customers.
-    // The function only reduces stock and refuses when not enough
-    // remains, so stock can never go negative.
-    for (const l of lines) {
-      await supabase.rpc("decrement_stock", { p_slug: l.row.slug, p_qty: l.quantity });
+      await supabase.from("orders").delete().eq("id", orderRow.id);
+      await releaseReserved();
+      throw new Error(`Your order could not be completed: ${itemsInsert.error.message}`);
     }
     invalidateCatalog();
     const shaped = shapeOrder(orderRow, itemRows as OrderItemRow[]);
@@ -1096,6 +1273,20 @@ export const api = {
     // contact_messages is an extra table used by the standalone build.
     const extra = await supabase.from("contact_messages").select("*", { count: "exact", head: true });
     tables.push({ name: "contact_messages", exists: !extra.error, rows: extra.error ? null : (extra.count ?? 0) });
+    // The atomic place_order function: probed read-only through the
+    // PostgREST root document, which lists every exposed RPC.
+    let placeOrderReady = false;
+    try {
+      const res = await fetch(`${SUPABASE_URL}/rest/v1/`, {
+        headers: { apikey: (import.meta.env.VITE_SUPABASE_ANON_KEY as string) ?? "" },
+      });
+      if (res.ok) {
+        const doc = (await res.json()) as { paths?: Record<string, unknown> };
+        placeOrderReady = !!doc.paths && "/rpc/place_order" in doc.paths;
+      }
+    } catch {
+      placeOrderReady = false;
+    }
     const schemaReady = tables.every((t) => t.exists);
     const missing = tables.filter((t) => !t.exists).map((t) => t.name);
     return {
@@ -1104,12 +1295,15 @@ export const api = {
       reachable: authReachable || tables.some((t) => t.exists),
       authReachable,
       schemaReady,
+      placeOrderReady,
       tables,
       message: !authReachable && !tables.some((t) => t.exists)
         ? "The Supabase project could not be reached from the store right now."
-        : schemaReady
-          ? "Connected — all Supabase tables are live and the store syncs to them."
-          : `Connected to the project, but ${missing.length} table${missing.length === 1 ? " is" : "s are"} not created yet (${missing.join(", ")}). Run the one-time setup SQL below in the Supabase SQL Editor to finish the connection.`,
+        : !schemaReady
+          ? `Connected to the project, but ${missing.length} table${missing.length === 1 ? " is" : "s are"} not created yet (${missing.join(", ")}). Run the one-time setup SQL below in the Supabase SQL Editor to finish the connection.`
+          : !placeOrderReady
+            ? "Connected — all Supabase tables are live. One update is still outstanding: the atomic place_order function is not installed yet, so re-run the updated setup SQL once in the Supabase SQL Editor — that is what makes Supabase itself refuse any order whose quantity exceeds the stock on hand."
+            : "Connected — all Supabase tables are live and the store syncs to them. Orders are placed through the atomic place_order function, so an order can never exceed the stock in Supabase.",
     };
   },
 
@@ -1856,6 +2050,132 @@ export const api = {
     return { subscribers, messages: [...local, ...dbMessages] };
   },
 
+
+  // ---------------------------------------------------------- stories
+  // Stories never expire automatically: published stories stay live
+  // until an admin hides (is_published = false) or deletes them.
+
+  async listStories(_args?: Record<string, never>): Promise<ApiResponses["listStories"]> {
+    void _args;
+    const { data, error } = await supabase
+      .from("stories")
+      .select("*")
+      .eq("is_published", true)
+      .order("sort_order", { ascending: true })
+      .order("created_at", { ascending: false });
+    if (error || !data) return { stories: [] };
+    return { stories: await Promise.all((data as StoryRow[]).map(shapeStory)) };
+  },
+
+  async adminListStories(args: { token: string }): Promise<ApiResponses["adminListStories"]> {
+    void args;
+    await requireAdminProfile();
+    const { data, error } = await supabase
+      .from("stories")
+      .select("*")
+      .order("sort_order", { ascending: true })
+      .order("created_at", { ascending: false });
+    if (error) throw new Error(error.message);
+    return { stories: await Promise.all(((data ?? []) as StoryRow[]).map(shapeStory)) };
+  },
+
+  async adminUploadStoryMedia(args: {
+    token: string;
+    dataBase64: string;
+    mimeType: string;
+  }): Promise<ApiResponses["adminUploadStoryMedia"]> {
+    void args.token;
+    await requireAdminProfile();
+    const isVideo = args.mimeType.startsWith("video/");
+    const isImage = args.mimeType.startsWith("image/");
+    if (!isVideo && !isImage) throw new Error("Please choose an image or a video file.");
+    const bytes = Uint8Array.from(atob(args.dataBase64), (c) => c.charCodeAt(0));
+    const max = isVideo ? 6_000_000 : 3_000_000;
+    if (bytes.length > max) throw new Error(isVideo ? "That video is larger than 6 MB." : "That image is larger than 3 MB.");
+    const ext = (args.mimeType.split("/")[1] ?? "bin").replace(/[^a-z0-9]/gi, "").toLowerCase() || "bin";
+    const path = `story-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}.${ext}`;
+    const { error } = await supabase.storage
+      .from("story-media")
+      .upload(path, bytes, { contentType: args.mimeType, upsert: false });
+    if (error) throw new Error(error.message);
+    return { blobKey: path, mediaType: isVideo ? ("video" as const) : ("image" as const) };
+  },
+
+  async adminSaveStory(args: {
+    token: string;
+    id?: number;
+    title: string;
+    caption: string;
+    mediaType: "image" | "video";
+    mediaKey: string;
+    mediaBlobKey?: string | null;
+    mediaUrl: string;
+    linkType: "none" | "product" | "category";
+    linkSlug: string;
+    isPublished: boolean;
+    sortOrder: number;
+  }): Promise<ApiResponses["adminSaveStory"]> {
+    await requireAdminProfile();
+    if (!args.title.trim()) throw new Error("Please give the story a title.");
+    let mediaUrl = args.mediaUrl ?? "";
+    let mediaKey = args.mediaKey ?? "";
+    if (args.mediaBlobKey !== undefined) {
+      if (args.mediaBlobKey) {
+        mediaUrl = supabase.storage.from("story-media").getPublicUrl(args.mediaBlobKey).data.publicUrl;
+        mediaKey = "";
+      } else if (args.mediaBlobKey === null) {
+        // Upload cleared: keep only an explicit external URL / library key.
+        mediaUrl = args.mediaUrl ?? "";
+      }
+    } else if (args.id) {
+      // Unchanged upload on an edit: keep what is already stored.
+      const existingId = uuid(args.id);
+      const { data } = await supabase.from("stories").select("media_url, media_key").eq("id", existingId).maybeSingle();
+      if (data) {
+        mediaUrl = (data as { media_url: string }).media_url ?? mediaUrl;
+        mediaKey = (data as { media_key: string }).media_key ?? mediaKey;
+      }
+    }
+    const row = {
+      title: args.title.trim(),
+      caption: args.caption ?? "",
+      media_type: args.mediaType,
+      media_key: mediaKey,
+      media_url: mediaUrl,
+      link_type: args.linkType,
+      link_slug: args.linkType === "none" ? "" : (args.linkSlug ?? ""),
+      is_published: args.isPublished,
+      sort_order: args.sortOrder ?? 0,
+    };
+    if (args.id) {
+      const { data, error } = await supabase
+        .from("stories")
+        .update(row)
+        .eq("id", uuid(args.id))
+        .select("*")
+        .single();
+      if (error) throw new Error(error.message);
+      return { story: await shapeStory(data as StoryRow) };
+    }
+    const { data, error } = await supabase.from("stories").insert(row).select("*").single();
+    if (error) throw new Error(error.message);
+    return { story: await shapeStory(data as StoryRow) };
+  },
+
+  async adminDeleteStory(args: { token: string; id: number }): Promise<ApiResponses["adminDeleteStory"]> {
+    void args.token;
+    await requireAdminProfile();
+    const id = uuid(args.id);
+    const { data } = await supabase.from("stories").select("media_url").eq("id", id).maybeSingle();
+    const { error } = await supabase.from("stories").delete().eq("id", id);
+    if (error) throw new Error(error.message);
+    const blobKey = data ? storyBlobKeyFromUrl((data as { media_url: string }).media_url ?? "") : null;
+    if (blobKey) {
+      await supabase.storage.from("story-media").remove([blobKey]).catch(() => undefined);
+    }
+    return { ok: true as const };
+  },
+
   async adminGetSettings(args: { token: string }): Promise<ApiResponses["adminGetSettings"]> {
     void args;
     await requireAdminProfile();
@@ -1958,6 +2278,11 @@ export interface ApiResponses {
   adminListReviews: { reviews: AdminReview[] };
   adminDeleteReview: { ok: true };
   adminListInbox: { subscribers: Subscriber[]; messages: InboxMessage[] };
+  listStories: { stories: Story[] };
+  adminListStories: { stories: Story[] };
+  adminUploadStoryMedia: { blobKey: string; mediaType: "image" | "video" };
+  adminSaveStory: { story: Story };
+  adminDeleteStory: { ok: true };
   adminGetSettings: { settings: Record<string, string> };
   adminUpdateSettings: { ok: true };
   seedCatalog: { seeded: boolean; products: number };
