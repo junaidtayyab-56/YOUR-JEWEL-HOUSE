@@ -426,7 +426,15 @@ insert into public.site_settings (key, value) values
   ('delivery_fee', '250'),
   ('free_delivery_above', '5000'),
   ('contact_email', 'care@yourjewelhouse.pk'),
-  ('contact_phone', '+92 300 123 4567')
+  ('contact_phone', '+92 300 123 4567'),
+  ('hero_image_key', 'hero'),
+  ('hero_visible', 'true'),
+  ('hero_eyebrow', 'The New Collection'),
+  ('hero_title_top', 'Elegance in'),
+  ('hero_title_accent', 'Detail.'),
+  ('hero_subtitle', 'Hand-finished artificial jewellery in warm champagne gold — necklaces, earrings, rings and sets designed to be worn, loved and kept. Delivered across Pakistan, payable on delivery.'),
+  ('hero_caption_kicker', 'As worn'),
+  ('hero_caption', 'The Layered Gold Edit')
 on conflict (key) do nothing;
 
 insert into public.coupons (code, description, discount_type, discount_value, min_subtotal, is_active)
@@ -512,6 +520,35 @@ where not exists (
   select 1 from public.product_images pi
   where pi.product_id = p.id and pi.sort_order = i.sort_order
 );
+
+-- ------------------------------------------------- stock decrement
+-- Catalogue writes are admin-only under RLS, so order-time stock
+-- decrements go through this one narrow SECURITY DEFINER function: it
+-- can only reduce stock, only when enough stock remains, and it
+-- returns false instead of ever letting stock go negative.
+create or replace function public.decrement_stock(p_slug text, p_qty integer)
+returns boolean
+language plpgsql
+security definer
+set search_path = public
+as $$
+declare
+  updated_rows integer;
+begin
+  if p_qty is null or p_qty <= 0 then
+    return false;
+  end if;
+  update public.products
+     set stock = stock - p_qty
+   where slug = p_slug
+     and stock >= p_qty;
+  get diagnostics updated_rows = row_count;
+  return updated_rows = 1;
+end;
+$$;
+
+revoke all on function public.decrement_stock(text, integer) from public;
+grant execute on function public.decrement_stock(text, integer) to anon, authenticated;
 
 -- Refresh the PostgREST schema cache so the API sees the new tables.
 notify pgrst, 'reload schema';
