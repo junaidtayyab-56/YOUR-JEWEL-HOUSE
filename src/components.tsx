@@ -128,10 +128,41 @@ export function SkeletonCard() {
 
 // ------------------------------------------------------------ product card
 
+// The storefront wordmark in its brand colours — YOUR in champagne
+// gold, JEWEL in royal burgundy, HOUSE in espresso brown. Typography,
+// size and spacing stay exactly as designed; only the colours differ.
+// If the store is renamed in Settings, words colour by position.
+const BRAND_WORD_COLORS = ["#C19A55", "#702F43", "#392D29"];
+
+export function BrandName({
+  name,
+  className = "",
+}: {
+  name: string;
+  className?: string;
+}) {
+  const words = name.trim().split(/\s+/).filter(Boolean);
+  return (
+    <span className={className}>
+      {words.map((word, i) => (
+        <span
+          key={`${word}-${i}`}
+          style={{ color: BRAND_WORD_COLORS[Math.min(i, 2)] }}
+        >
+          {i > 0 ? " " : ""}
+          {word}
+        </span>
+      ))}
+    </span>
+  );
+}
+
 export function ProductCard({ product }: { product: Product }) {
-  const { navigate, addToCart, wishlistIds, toggleWishlist } = useStore();
+  const { navigate, addToCart, wishlistIds, toggleWishlist, cart } = useStore();
   const inWishlist = wishlistIds.includes(product.id);
   const soldOut = product.stock <= 0;
+  const inBag = cart.find((l) => l.productId === product.id)?.qty ?? 0;
+  const bagFull = !soldOut && inBag >= product.stock;
   return (
     <article className="group fade-in">
       <div className="relative overflow-hidden bg-[#f1ede5]">
@@ -155,7 +186,7 @@ export function ProductCard({ product }: { product: Product }) {
         )}
         {soldOut && (
           <span className="absolute left-3 top-3 bg-[#81796e] px-2 py-1 text-[10px] font-medium uppercase tracking-[0.16em] text-white">
-            Sold out
+            Out of Stock
           </span>
         )}
         <button
@@ -177,10 +208,11 @@ export function ProductCard({ product }: { product: Product }) {
         {!soldOut && (
           <button
             type="button"
-            onClick={() => addToCart(product.id)}
-            className="absolute inset-x-0 bottom-0 translate-y-0 bg-[#29251f]/90 py-3 text-[11px] font-medium uppercase tracking-[0.2em] text-[#faf8f4] backdrop-blur transition hover:bg-[#29251f] sm:translate-y-full sm:group-hover:translate-y-0"
+            disabled={bagFull}
+            onClick={() => addToCart(product.id, 1, product.stock)}
+            className="absolute inset-x-0 bottom-0 translate-y-0 bg-[#29251f]/90 py-3 text-[11px] font-medium uppercase tracking-[0.2em] text-[#faf8f4] backdrop-blur transition hover:bg-[#29251f] disabled:cursor-not-allowed disabled:bg-[#81796e]/90 sm:translate-y-full sm:group-hover:translate-y-0"
           >
-            Add to Bag
+            {bagFull ? `All ${product.stock} in your bag` : "Add to Bag"}
           </button>
         )}
       </div>
@@ -218,7 +250,7 @@ export function ProductCard({ product }: { product: Product }) {
             }`}
           />
           {soldOut
-            ? "Sold out"
+            ? "Out of Stock"
             : product.stock <= 5
               ? `Only ${product.stock} left in stock`
               : "In stock"}
@@ -294,8 +326,8 @@ export function Header() {
             className="cursor-pointer text-center"
             aria-label="YOUR JEWEL HOUSE — home"
           >
-            <span className="font-display block text-[21px] font-semibold uppercase leading-none tracking-[0.18em] text-[#29251f] sm:text-2xl">
-              {settings["store_name"] ?? "YOUR JEWEL HOUSE"}
+            <span className="font-display block text-[21px] font-semibold uppercase leading-none tracking-[0.18em] sm:text-2xl">
+              <BrandName name={settings["store_name"] ?? "YOUR JEWEL HOUSE"} />
             </span>
             <span className="mt-1 block text-[9px] uppercase tracking-[0.42em] text-[#a98850]">
               Fine Artificial Jewellery
