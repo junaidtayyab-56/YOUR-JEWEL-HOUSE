@@ -203,6 +203,26 @@ export function ProductCard({ product }: { product: Product }) {
             </span>
           )}
         </span>
+        <span
+          className={`mt-1.5 flex items-center gap-1.5 text-xs ${
+            soldOut
+              ? "font-medium text-[#9c3d2e]"
+              : product.stock <= 5
+                ? "font-semibold text-[#9c3d2e]"
+                : "text-[#4c6b4f]"
+          }`}
+        >
+          <span
+            className={`h-1.5 w-1.5 rounded-full ${
+              soldOut ? "bg-[#9c3d2e]" : product.stock <= 5 ? "bg-[#9c3d2e]" : "bg-[#4c6b4f]"
+            }`}
+          />
+          {soldOut
+            ? "Sold out"
+            : product.stock <= 5
+              ? `Only ${product.stock} left in stock`
+              : "In stock"}
+        </span>
       </button>
     </article>
   );

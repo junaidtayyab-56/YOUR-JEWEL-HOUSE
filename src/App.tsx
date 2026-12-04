@@ -143,28 +143,38 @@ function RouteSync() {
   const { route, navigate } = useStore();
   const location = useLocation();
   const routerNavigate = useNavigate();
-  const lastRouteJson = useRef<string>("");
+  // JSON of the last route both sides agreed on. The previous two-effect
+  // version raced on first load: the store still held its initial "home"
+  // route and pushed "/" over a real deep link (/shop, /supabase-setup)
+  // before the URL -> store effect could apply it. One effect with an
+  // explicit first-sync rule removes the race: on first load the URL
+  // always wins.
+  const syncedJson = useRef<string | null>(null);
 
-  // URL → store (deep links, refresh, back/forward)
   useEffect(() => {
     const parsed = pathToRoute(location.pathname, location.search);
-    if (JSON.stringify(parsed) !== JSON.stringify(route)) {
-      lastRouteJson.current = JSON.stringify(parsed);
+    const parsedJson = JSON.stringify(parsed);
+    const routeJson = JSON.stringify(route);
+    if (syncedJson.current === null) {
+      // First sync — deep link / refresh: the URL wins.
+      syncedJson.current = parsedJson;
+      if (parsedJson !== routeJson) navigate(parsed);
+      return;
+    }
+    if (routeJson !== syncedJson.current) {
+      // In-app navigation changed the route: push it to the URL.
+      syncedJson.current = routeJson;
+      const path = routeToPath(route);
+      const current = location.pathname + location.search;
+      if (path !== current) routerNavigate(path);
+      return;
+    }
+    if (parsedJson !== syncedJson.current) {
+      // Back/forward or an external URL change: the URL wins.
+      syncedJson.current = parsedJson;
       navigate(parsed);
     }
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [location.pathname, location.search]);
-
-  // store → URL (in-app navigation)
-  useEffect(() => {
-    const json = JSON.stringify(route);
-    if (json === lastRouteJson.current) return;
-    lastRouteJson.current = json;
-    const path = routeToPath(route);
-    const current = location.pathname + location.search;
-    if (path !== current) routerNavigate(path);
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [route]);
+  }, [route, location.pathname, location.search, navigate, routerNavigate]);
 
   return null;
 }
