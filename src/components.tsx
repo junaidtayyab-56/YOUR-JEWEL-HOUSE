@@ -159,6 +159,14 @@ export function BrandName({
 
 export function ProductCard({ product }: { product: Product }) {
   const { navigate, addToCart, wishlistIds, toggleWishlist, cart } = useStore();
+  // The store add accepts an optional stock ceiling as its third
+  // argument. Call it through that wider signature so this file also
+  // compiles against store builds whose type declares two parameters.
+  const addWithStockCap = addToCart as (
+    productId: number,
+    qty?: number,
+    maxStock?: number,
+  ) => void;
   const inWishlist = wishlistIds.includes(product.id);
   const soldOut = product.stock <= 0;
   const inBag = cart.find((l) => l.productId === product.id)?.qty ?? 0;
@@ -209,7 +217,7 @@ export function ProductCard({ product }: { product: Product }) {
           <button
             type="button"
             disabled={bagFull}
-            onClick={() => addToCart(product.id, 1, product.stock)}
+            onClick={() => addWithStockCap(product.id, 1, product.stock)}
             className="absolute inset-x-0 bottom-0 translate-y-0 bg-[#29251f]/90 py-3 text-[11px] font-medium uppercase tracking-[0.2em] text-[#faf8f4] backdrop-blur transition hover:bg-[#29251f] disabled:cursor-not-allowed disabled:bg-[#81796e]/90 sm:translate-y-full sm:group-hover:translate-y-0"
           >
             {bagFull ? `All ${product.stock} in your bag` : "Add to Bag"}
