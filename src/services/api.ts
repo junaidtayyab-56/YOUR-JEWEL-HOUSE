@@ -1,0 +1,1927 @@
+// Service layer for YOUR JEWEL HOUSE (standalone Vite build).
+//
+// Every screen in this app was built against an `api` object with the
+// method names and response shapes below. In this standalone build the
+// same contract is implemented directly on Supabase (PostgreSQL + Auth)
+// from src/lib/supabase.ts — there is no custom backend server. Row
+// Level Security in supabase/setup.sql is the security boundary:
+// visitors read only published products, customers reach only their
+// own rows, and catalogue/settings writes require profiles.is_admin.
+//
+// Supabase primary keys are UUIDs while the UI works with numeric ids,
+// so this module keeps a session registry mapping each UUID to a
+// stable number (and back). All ids the UI sees come from here.
+//
+// If the Supabase tables have not been created yet (setup.sql not run),
+// catalogue reads fall back to the bundled starter catalogue so a fresh
+// clone still renders — but accounts, orders and admin writes always
+// require the real tables and fail with a clear message otherwise.
+
+import { supabase, SUPABASE_PROJECT_REF, SUPABASE_TABLES, SUPABASE_URL } from "../lib/supabase";
+import { SUPABASE_SETUP_SQL } from "../lib/setupSql";
+import type {
+  Address,
+  AdminCategory,
+  AdminCustomer,
+  AdminProduct,
+  AdminReview,
+  AdminSession,
+  Coupon,
+  DashboardData,
+  InboxMessage,
+  Order,
+  Product,
+  Review,
+  SessionCustomer,
+  StorefrontCategory,
+  Subscriber,
+  SupabaseStatus,
+} from "../lib/types";
+import { SEED_CATEGORIES, SEED_COUPON, SEED_PRODUCTS, SEED_SETTINGS } from "./seed";
+
+// ------------------------------------------------------------ id registry
+
+const numByUuid = new Map<string, number>();
+const uuidByNum = new Map<number, string>();
+let nextNum = 1;
+
+function num(uuid: string): number {
+  let n = numByUuid.get(uuid);
+  if (n == null) {
+    n = nextNum++;
+    numByUuid.set(uuid, n);
+    uuidByNum.set(n, uuid);
+  }
+  return n;
+}
+
+function uuid(n: number): string {
+  const u = uuidByNum.get(n);
+  if (!u) throw new Error("That item is no longer available.");
+  return u;
+}
+
+// Non-UUID local ids (seed fallback rows, contact outbox) get negative
+// numbers so they can never collide with registry ids.
+let nextLocal = -1;
+function localNum(): number {
+  return nextLocal--;
+}
+
+// ------------------------------------------------------------ row types
+
+interface CategoryRow {
+  id: string;
+  slug: string;
+  name: string;
+  description: string;
+  image_key: string;
+  sort_order: number;
+}
+interface ProductRow {
+  id: string;
+  slug: string;
+  category_id: string;
+  name: string;
+  description: string;
+  material: string;
+  colour: string;
+  specifications: Record<string, string> | null;
+  price: number;
+  sale_price: number | null;
+  stock: number;
+  is_published: boolean;
+  is_featured: boolean;
+  is_bestseller: boolean;
+  created_at: string;
+  updated_at: string;
+}
+interface ImageRow {
+  product_id: string;
+  image_key: string;
+  sort_order: number;
+}
+interface ReviewRow {
+  id: string;
+  product_id: string;
+  author_name: string;
+  rating: number;
+  title: string;
+  body: string;
+  created_at: string;
+}
+interface ProfileRow {
+  id: string;
+  full_name: string;
+  email: string;
+  phone: string;
+  is_admin: boolean;
+  created_at: string;
+}
+interface OrderRow {
+  id: string;
+  order_number: string;
+  customer_id: string | null;
+  customer_name: string;
+  email: string;
+  phone: string;
+  street: string;
+  city: string;
+  postal_code: string;
+  instructions: string;
+  subtotal: number;
+  discount: number;
+  coupon_code: string | null;
+  delivery_fee: number;
+  total: number;
+  payment_method: string;
+  payment_status: string;
+  status: string;
+  created_at: string;
+}
+interface OrderItemRow {
+  order_id: string;
+  product_id: string;
+  product_name: string;
+  image_key: string;
+  unit_price: number;
+  quantity: number;
+}
+
+// ------------------------------------------------------------ catalogue
+
+interface Catalog {
+  categories: CategoryRow[];
+  products: ProductRow[];
+  images: ImageRow[];
+  reviews: ReviewRow[];
+  fromSeed: boolean;
+}
+
+let catalogCache: Promise<Catalog> | null = null;
+
+function invalidateCatalog() {
+  catalogCache = null;
+}
+
+function seedCatalog(): Catalog {
+  const categories: CategoryRow[] = SEED_CATEGORIES.map((c, i) => ({
+    id: `seed-cat-${c.slug}`,
+    slug: c.slug,
+    name: c.name,
+    description: c.description,
+    image_key: c.imageKey,
+    sort_order: i,
+  }));
+  const catId = new Map(categories.map((c) => [c.slug, c.id]));
+  const now = Date.now();
+  const products: ProductRow[] = SEED_PRODUCTS.map((p) => ({
+    id: `seed-prod-${p.slug}`,
+    slug: p.slug,
+    category_id: catId.get(p.category) ?? "",
+    name: p.name,
+    description: p.description,
+    material: p.material,
+    colour: p.colour,
+    specifications: {},
+    price: p.price,
+    sale_price: p.salePrice,
+    stock: p.stock,
+    is_published: true,
+    is_featured: Boolean(p.featured),
+    is_bestseller: Boolean(p.bestseller),
+    created_at: new Date(now - p.daysAgo * 86_400_000).toISOString(),
+    updated_at: new Date(now - p.daysAgo * 86_400_000).toISOString(),
+  }));
+  const images: ImageRow[] = SEED_PRODUCTS.flatMap((p) =>
+    p.images.map((image_key, i) => ({
+      product_id: `seed-prod-${p.slug}`,
+      image_key,
+      sort_order: i,
+    })),
+  );
+  return { categories, products, images, reviews: [], fromSeed: true };
+}
+
+async function loadCatalog(includeUnpublished = false): Promise<Catalog> {
+  if (!catalogCache) {
+    catalogCache = (async (): Promise<Catalog> => {
+      const [cats, prods, imgs, revs] = await Promise.all([
+        supabase.from("categories").select("*").order("sort_order"),
+        supabase.from("products").select("*").order("created_at", { ascending: false }),
+        supabase.from("product_images").select("*").order("sort_order"),
+        supabase.from("reviews").select("*").order("created_at", { ascending: false }),
+      ]);
+      if (cats.error || prods.error || !prods.data || prods.data.length === 0) {
+        // Tables missing or empty — render the starter catalogue so the
+        // store is still browsable before the one-time setup SQL runs.
+        return seedCatalog();
+      }
+      return {
+        categories: (cats.data ?? []) as CategoryRow[],
+        products: (prods.data ?? []) as ProductRow[],
+        images: (imgs.data ?? []) as ImageRow[],
+        reviews: (revs.data ?? []) as ReviewRow[],
+        fromSeed: false,
+      };
+    })();
+  }
+  const catalog = await catalogCache;
+  if (includeUnpublished || catalog.fromSeed) return catalog;
+  return catalog;
+}
+
+function shapeProduct(catalog: Catalog, row: ProductRow): Product {
+  const cat = catalog.categories.find((c) => c.id === row.category_id);
+  const images = catalog.images
+    .filter((i) => i.product_id === row.id)
+    .sort((a, b) => a.sort_order - b.sort_order)
+    .map((i) => i.image_key);
+  const revs = catalog.reviews.filter((r) => r.product_id === row.id);
+  const ratingCount = revs.length;
+  const ratingAvg = ratingCount
+    ? revs.reduce((s, r) => s + r.rating, 0) / ratingCount
+    : 0;
+  return {
+    id: num(row.id),
+    slug: row.slug,
+    name: row.name,
+    categorySlug: cat?.slug ?? "",
+    categoryName: cat?.name ?? "",
+    description: row.description,
+    material: row.material,
+    colour: row.colour,
+    specifications: row.specifications ?? {},
+    price: row.price,
+    salePrice: row.sale_price,
+    stock: row.stock,
+    isFeatured: row.is_featured,
+    isBestseller: row.is_bestseller,
+    images,
+    ratingAvg,
+    ratingCount,
+    createdAt: row.created_at,
+  };
+}
+
+function shapeAdminProduct(catalog: Catalog, row: ProductRow): AdminProduct {
+  const base = shapeProduct(catalog, row);
+  return {
+    ...base,
+    categoryId: num(row.category_id),
+    isPublished: row.is_published,
+    updatedAt: row.updated_at,
+  };
+}
+
+// ------------------------------------------------------------ settings
+
+async function loadSettings(): Promise<Record<string, string>> {
+  const { data, error } = await supabase.from("site_settings").select("key,value");
+  if (error || !data) return { ...SEED_SETTINGS };
+  const out: Record<string, string> = { ...SEED_SETTINGS };
+  for (const row of data as Array<{ key: string; value: string }>) out[row.key] = row.value;
+  return out;
+}
+
+function deliveryFor(settings: Record<string, string>, afterDiscount: number): number {
+  const fee = Number(settings["delivery_fee"] ?? "250") || 0;
+  const freeAbove = Number(settings["free_delivery_above"] ?? "5000") || 0;
+  return afterDiscount >= freeAbove ? 0 : fee;
+}
+
+// ------------------------------------------------------------ auth
+
+async function currentAuthUser() {
+  const { data } = await supabase.auth.getSession();
+  return data.session?.user ?? null;
+}
+
+async function profileFor(userId: string): Promise<ProfileRow | null> {
+  const { data } = await supabase
+    .from("profiles")
+    .select("*")
+    .eq("id", userId)
+    .maybeSingle();
+  return (data as ProfileRow | null) ?? null;
+}
+
+async function currentProfile(): Promise<{ userId: string; profile: ProfileRow } | null> {
+  const user = await currentAuthUser();
+  if (!user) return null;
+  const profile = await profileFor(user.id);
+  if (!profile) return null;
+  return { userId: user.id, profile };
+}
+
+async function requireProfile(): Promise<{ userId: string; profile: ProfileRow }> {
+  const me = await currentProfile();
+  if (!me) throw new Error("Please sign in to continue.");
+  return me;
+}
+
+async function requireAdminProfile(): Promise<{ userId: string; profile: ProfileRow }> {
+  const me = await requireProfile();
+  if (!me.profile.is_admin) {
+    throw new Error("Admin access required. This account does not have administrator permission.");
+  }
+  return me;
+}
+
+function toCustomer(p: ProfileRow): SessionCustomer {
+  return { id: num(p.id), fullName: p.full_name, email: p.email, phone: p.phone };
+}
+
+function toAdmin(p: ProfileRow): AdminSession {
+  return { id: num(p.id), fullName: p.full_name, email: p.email, phone: p.phone, isAdmin: p.is_admin };
+}
+
+async function ensureProfileRow(userId: string, fullName: string, email: string, phone: string) {
+  // The setup SQL installs an auth.users → profiles trigger; this upsert
+  // covers projects where the trigger has not run yet.
+  await supabase
+    .from("profiles")
+    .upsert(
+      { id: userId, full_name: fullName, email, phone },
+      { onConflict: "id", ignoreDuplicates: true },
+    );
+}
+
+function slugify(input: string): string {
+  const base = input
+    .toLowerCase()
+    .trim()
+    .replace(/[^a-z0-9]+/g, "-")
+    .replace(/^-+|-+$/g, "")
+    .slice(0, 80);
+  return base || `item-${Date.now().toString(36)}`;
+}
+
+// ------------------------------------------------------------ orders
+
+function shapeOrder(row: OrderRow, items: OrderItemRow[]): Order {
+  return {
+    id: num(row.id),
+    orderNumber: row.order_number,
+    customerName: row.customer_name,
+    email: row.email,
+    phone: row.phone,
+    street: row.street,
+    city: row.city,
+    postalCode: row.postal_code,
+    instructions: row.instructions,
+    subtotal: row.subtotal,
+    discount: row.discount,
+    couponCode: row.coupon_code,
+    deliveryFee: row.delivery_fee,
+    total: row.total,
+    paymentMethod: row.payment_method,
+    paymentStatus: row.payment_status,
+    status: row.status,
+    supabaseSaved: true,
+    supabaseNote: "This order is saved in your Supabase project.",
+    createdAt: row.created_at,
+    items: items
+      .filter((i) => i.order_id === row.id)
+      .map((i) => ({
+        productId: num(i.product_id),
+        productName: i.product_name,
+        imageKey: i.image_key,
+        unitPrice: i.unit_price,
+        quantity: i.quantity,
+      })),
+  };
+}
+
+async function loadOrdersWithItems(filter?: { customerId?: string }): Promise<Order[]> {
+  let query = supabase.from("orders").select("*").order("created_at", { ascending: false });
+  if (filter?.customerId) query = query.eq("customer_id", filter.customerId);
+  const { data, error } = await query;
+  if (error) throw new Error(error.message);
+  const rows = (data ?? []) as OrderRow[];
+  if (rows.length === 0) return [];
+  const { data: itemData } = await supabase
+    .from("order_items")
+    .select("*")
+    .in("order_id", rows.map((r) => r.id));
+  const items = (itemData ?? []) as OrderItemRow[];
+  return rows.map((r) => shapeOrder(r, items));
+}
+
+// Last order placed in this browser session — lets the confirmation page
+// render even when a guest order cannot be re-read under RLS yet.
+const LAST_ORDER_KEY = "yjh-last-order";
+function rememberOrder(order: Order) {
+  try {
+    sessionStorage.setItem(LAST_ORDER_KEY, JSON.stringify(order));
+  } catch { /* private mode */ }
+}
+function recallOrder(orderNumber: string): Order | null {
+  try {
+    const raw = sessionStorage.getItem(LAST_ORDER_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as Order;
+    return parsed.orderNumber === orderNumber ? parsed : null;
+  } catch {
+    return null;
+  }
+}
+
+// ------------------------------------------------------------ coupons
+
+interface CouponRow {
+  id: string;
+  code: string;
+  description: string;
+  discount_type: string;
+  discount_value: number;
+  min_subtotal: number;
+  is_active: boolean;
+}
+
+async function couponDiscount(code: string, subtotal: number): Promise<{ discount: number; coupon: CouponRow }> {
+  const { data, error } = await supabase
+    .from("coupons")
+    .select("*")
+    .eq("code", code.trim().toUpperCase())
+    .maybeSingle();
+  if (error) throw new Error("Coupons are unavailable until the Supabase setup SQL has been run.");
+  const coupon = data as CouponRow | null;
+  if (!coupon || !coupon.is_active) throw new Error("That coupon code is not valid.");
+  if (subtotal < coupon.min_subtotal) {
+    throw new Error(`This coupon needs a subtotal of at least Rs. ${coupon.min_subtotal.toLocaleString("en-PK")}.`);
+  }
+  const discount =
+    coupon.discount_type === "percent"
+      ? Math.floor((subtotal * coupon.discount_value) / 100)
+      : Math.min(Math.floor(coupon.discount_value), subtotal);
+  return { discount, coupon };
+}
+
+// ------------------------------------------------------------ contact outbox
+// Contact messages live in public.contact_messages once setup.sql has
+// run. Before that, messages are kept in this browser's outbox so the
+// form never silently loses a message.
+
+const OUTBOX_KEY = "yjh-contact-outbox";
+interface OutboxMessage extends InboxMessage { _local: true }
+function readOutbox(): OutboxMessage[] {
+  try {
+    return JSON.parse(localStorage.getItem(OUTBOX_KEY) ?? "[]") as OutboxMessage[];
+  } catch {
+    return [];
+  }
+}
+function pushOutbox(m: Omit<InboxMessage, "id" | "createdAt">) {
+  const list = readOutbox();
+  list.unshift({ ...m, id: localNum(), createdAt: new Date().toISOString(), _local: true });
+  localStorage.setItem(OUTBOX_KEY, JSON.stringify(list.slice(0, 50)));
+}
+
+// ============================================================ public API
+
+export const api = {
+  // ---------------------------------------------------------- catalogue
+
+  async getStorefront(_args?: Record<string, never>): Promise<ApiResponses["getStorefront"]> {
+    const [catalog, settings] = await Promise.all([loadCatalog(), loadSettings()]);
+    const published = catalog.products.filter((p) => p.is_published);
+    const counts = new Map<string, number>();
+    for (const p of published) counts.set(p.category_id, (counts.get(p.category_id) ?? 0) + 1);
+    const shaped = published.map((p) => shapeProduct(catalog, p));
+    const bySlug = new Map(shaped.map((p) => [p.slug, p]));
+    const pick = (rows: ProductRow[]) =>
+      rows.map((r) => bySlug.get(r.slug)).filter((p): p is Product => Boolean(p));
+    const newest = [...published].sort(
+      (a, b) => new Date(b.created_at).getTime() - new Date(a.created_at).getTime(),
+    );
+    return {
+      settings,
+      categories: catalog.categories.map((c): StorefrontCategory => ({
+        slug: c.slug,
+        name: c.name,
+        description: c.description,
+        imageKey: c.image_key,
+        productCount: counts.get(c.id) ?? 0,
+      })),
+      featured: pick(published.filter((p) => p.is_featured)).slice(0, 4),
+      newArrivals: pick(newest.slice(0, 8)),
+      bestSellers: pick(published.filter((p) => p.is_bestseller)).slice(0, 8),
+    };
+  },
+
+  async listProducts(args: {
+    category?: string;
+    search?: string;
+    maxPrice?: number;
+    inStockOnly?: boolean;
+    sort?: "newest" | "price-asc" | "price-desc" | "popular";
+    limit?: number;
+  }): Promise<ApiResponses["listProducts"]> {
+    const catalog = await loadCatalog();
+    const published = catalog.products.filter((p) => p.is_published);
+    const ceiling = published.reduce((m, r) => Math.max(m, r.sale_price ?? r.price), 0);
+    let shaped = published.map((p) => shapeProduct(catalog, p));
+    if (args.category) shaped = shaped.filter((p) => p.categorySlug === args.category);
+    if (args.search) {
+      const q = args.search.toLowerCase();
+      shaped = shaped.filter(
+        (p) =>
+          p.name.toLowerCase().includes(q) ||
+          p.description.toLowerCase().includes(q) ||
+          p.categoryName.toLowerCase().includes(q),
+      );
+    }
+    if (args.maxPrice != null) shaped = shaped.filter((p) => (p.salePrice ?? p.price) <= args.maxPrice!);
+    if (args.inStockOnly) shaped = shaped.filter((p) => p.stock > 0);
+    const effective = (p: Product) => p.salePrice ?? p.price;
+    switch (args.sort) {
+      case "price-asc":
+        shaped.sort((a, b) => effective(a) - effective(b));
+        break;
+      case "price-desc":
+        shaped.sort((a, b) => effective(b) - effective(a));
+        break;
+      case "popular":
+        shaped.sort((a, b) => b.ratingCount - a.ratingCount || b.ratingAvg - a.ratingAvg);
+        break;
+      default:
+        shaped.sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime());
+    }
+    return { products: shaped.slice(0, args.limit ?? 24), priceCeiling: ceiling };
+  },
+
+  async getProduct(args: { slug: string }): Promise<ApiResponses["getProduct"]> {
+    const catalog = await loadCatalog();
+    const row = catalog.products.find((p) => p.slug === args.slug && p.is_published);
+    if (!row) throw new Error("Product not found.");
+    const product = shapeProduct(catalog, row);
+    const reviews: Review[] = catalog.reviews
+      .filter((r) => r.product_id === row.id)
+      .map((r) => ({
+        id: num(r.id),
+        authorName: r.author_name,
+        rating: r.rating,
+        title: r.title,
+        body: r.body,
+        createdAt: r.created_at,
+      }));
+    const related = catalog.products
+      .filter((p) => p.category_id === row.category_id && p.id !== row.id && p.is_published)
+      .slice(0, 4)
+      .map((p) => shapeProduct(catalog, p));
+    return { product, reviews, related };
+  },
+
+  async getProductsByIds(args: { ids: number[] }): Promise<ApiResponses["getProductsByIds"]> {
+    if (args.ids.length === 0) return { products: [] };
+    const catalog = await loadCatalog();
+    const wanted = new Set(args.ids);
+    return {
+      products: catalog.products
+        .filter((p) => p.is_published && wanted.has(num(p.id)))
+        .map((p) => shapeProduct(catalog, p)),
+    };
+  },
+
+  // ---------------------------------------------------------- accounts
+
+  async register(args: {
+    fullName: string;
+    email: string;
+    phone: string;
+    password: string;
+  }): Promise<ApiResponses["register"]> {
+    const { data, error } = await supabase.auth.signUp({
+      email: args.email,
+      password: args.password,
+      options: { data: { full_name: args.fullName, phone: args.phone } },
+    });
+    if (error) throw new Error(error.message);
+    let session = data.session;
+    if (!session) {
+      const signIn = await supabase.auth.signInWithPassword({
+        email: args.email,
+        password: args.password,
+      });
+      if (signIn.error || !signIn.data.session) {
+        throw new Error(
+          "Account created — please confirm your email from your inbox, then sign in.",
+        );
+      }
+      session = signIn.data.session;
+    }
+    const userId = session.user.id;
+    await ensureProfileRow(userId, args.fullName, args.email, args.phone);
+    const profile = await profileFor(userId);
+    const customer: SessionCustomer = profile
+      ? toCustomer(profile)
+      : { id: num(userId), fullName: args.fullName, email: args.email, phone: args.phone };
+    return { token: session.access_token, customer };
+  },
+
+  async login(args: { email: string; password: string }): Promise<ApiResponses["login"]> {
+    const { data, error } = await supabase.auth.signInWithPassword({
+      email: args.email,
+      password: args.password,
+    });
+    if (error || !data.session) throw new Error(error?.message ?? "Sign-in failed. Please try again.");
+    const profile = await profileFor(data.session.user.id);
+    const customer: SessionCustomer = profile
+      ? toCustomer(profile)
+      : {
+          id: num(data.session.user.id),
+          fullName: (data.session.user.user_metadata?.full_name as string) ?? "",
+          email: args.email,
+          phone: (data.session.user.user_metadata?.phone as string) ?? "",
+        };
+    return { token: data.session.access_token, customer };
+  },
+
+  async logout(_args: { token: string }): Promise<{ ok: true }> {
+    await supabase.auth.signOut();
+    return { ok: true as const };
+  },
+
+  async getSession(_args: { token?: string }): Promise<ApiResponses["getSession"]> {
+    const me = await currentProfile();
+    return { customer: me ? toCustomer(me.profile) : null };
+  },
+
+  async updateProfile(args: {
+    token: string;
+    fullName: string;
+    phone: string;
+  }): Promise<ApiResponses["updateProfile"]> {
+    const me = await requireProfile();
+    const { error } = await supabase
+      .from("profiles")
+      .update({ full_name: args.fullName, phone: args.phone })
+      .eq("id", me.userId);
+    if (error) throw new Error(error.message);
+    return { customer: toCustomer({ ...me.profile, full_name: args.fullName, phone: args.phone }) };
+  },
+
+  async changePassword(args: {
+    token: string;
+    currentPassword: string;
+    newPassword: string;
+  }): Promise<{ ok: true }> {
+    const me = await requireProfile();
+    const reauth = await supabase.auth.signInWithPassword({
+      email: me.profile.email,
+      password: args.currentPassword,
+    });
+    if (reauth.error) throw new Error("Your current password is incorrect.");
+    const { error } = await supabase.auth.updateUser({ password: args.newPassword });
+    if (error) throw new Error(error.message);
+    return { ok: true as const };
+  },
+
+  async requestPasswordReset(args: { email: string }): Promise<ApiResponses["requestPasswordReset"]> {
+    const redirectTo =
+      typeof window !== "undefined" ? `${window.location.origin}/reset-password` : undefined;
+    const { error } = await supabase.auth.resetPasswordForEmail(args.email, { redirectTo });
+    if (error) throw new Error(error.message);
+    // Supabase emails a recovery link; there is no in-app token to return.
+    return { resetToken: null };
+  },
+
+  async resetPassword(args: { resetToken: string; newPassword: string }): Promise<{ ok: true }> {
+    // Reached from the Supabase recovery email link: detectSessionInUrl
+    // turns the link into a session, and updateUser sets the new password.
+    const user = await currentAuthUser();
+    if (!user) {
+      throw new Error(
+        "This reset link has expired or was opened in a different browser. Please request a new one from the Forgot Password page.",
+      );
+    }
+    const { error } = await supabase.auth.updateUser({ password: args.newPassword });
+    if (error) throw new Error(error.message);
+    return { ok: true as const };
+  },
+
+  // ---------------------------------------------------------- addresses
+
+  async listAddresses(_args: { token: string }): Promise<ApiResponses["listAddresses"]> {
+    const me = await requireProfile();
+    const { data, error } = await supabase
+      .from("addresses")
+      .select("*")
+      .eq("user_id", me.userId)
+      .order("is_default", { ascending: false });
+    if (error) throw new Error(error.message);
+    return {
+      addresses: (data ?? []).map((a): Address => {
+        const row = a as {
+          id: string; label: string; full_name: string; phone: string; street: string;
+          city: string; postal_code: string; instructions: string; is_default: boolean;
+        };
+        return {
+          id: num(row.id),
+          label: row.label,
+          fullName: row.full_name,
+          phone: row.phone,
+          street: row.street,
+          city: row.city,
+          postalCode: row.postal_code,
+          instructions: row.instructions,
+          isDefault: row.is_default,
+        };
+      }),
+    };
+  },
+
+  async addAddress(args: {
+    token: string;
+    label?: string;
+    fullName: string;
+    phone: string;
+    street: string;
+    city: string;
+    postalCode?: string;
+    instructions?: string;
+    makeDefault?: boolean;
+  }): Promise<ApiResponses["addAddress"]> {
+    const me = await requireProfile();
+    const { data: existing } = await supabase
+      .from("addresses")
+      .select("id")
+      .eq("user_id", me.userId);
+    const isDefault = Boolean(args.makeDefault) || (existing ?? []).length === 0;
+    if (isDefault) {
+      await supabase.from("addresses").update({ is_default: false }).eq("user_id", me.userId);
+    }
+    const { data, error } = await supabase
+      .from("addresses")
+      .insert({
+        user_id: me.userId,
+        label: args.label ?? "Home",
+        full_name: args.fullName,
+        phone: args.phone,
+        street: args.street,
+        city: args.city,
+        postal_code: args.postalCode ?? "",
+        instructions: args.instructions ?? "",
+        is_default: isDefault,
+      })
+      .select("id")
+      .single();
+    if (error || !data) throw new Error(error?.message ?? "Could not save the address.");
+    return { id: num((data as { id: string }).id) };
+  },
+
+  async deleteAddress(args: { token: string; addressId: number }): Promise<{ ok: true }> {
+    const me = await requireProfile();
+    const { error } = await supabase
+      .from("addresses")
+      .delete()
+      .eq("id", uuid(args.addressId))
+      .eq("user_id", me.userId);
+    if (error) throw new Error(error.message);
+    return { ok: true as const };
+  },
+
+  // ---------------------------------------------------------- wishlist
+
+  async getWishlist(_args: { token: string }): Promise<ApiResponses["getWishlist"]> {
+    const me = await requireProfile();
+    const { data: wl } = await supabase
+      .from("wishlists")
+      .select("id")
+      .eq("user_id", me.userId)
+      .maybeSingle();
+    const wishlistId = (wl as { id: string } | null)?.id;
+    if (!wishlistId) return { products: [], productIds: [] };
+    const { data: items } = await supabase
+      .from("wishlist_items")
+      .select("product_id")
+      .eq("wishlist_id", wishlistId);
+    const ids = ((items ?? []) as Array<{ product_id: string }>).map((i) => i.product_id);
+    const catalog = await loadCatalog();
+    return {
+      products: catalog.products
+        .filter((p) => ids.includes(p.id) && p.is_published)
+        .map((p) => shapeProduct(catalog, p)),
+      productIds: ids.map((id) => num(id)),
+    };
+  },
+
+  async toggleWishlist(args: { token: string; productId: number }): Promise<ApiResponses["toggleWishlist"]> {
+    const me = await requireProfile();
+    const productUuid = uuid(args.productId);
+    let { data: wl } = await supabase
+      .from("wishlists")
+      .select("id")
+      .eq("user_id", me.userId)
+      .maybeSingle();
+    if (!wl) {
+      const created = await supabase
+        .from("wishlists")
+        .insert({ user_id: me.userId })
+        .select("id")
+        .single();
+      if (created.error || !created.data) {
+        throw new Error(created.error?.message ?? "Could not open your wishlist.");
+      }
+      wl = created.data;
+    }
+    const wishlistId = (wl as { id: string }).id;
+    const { data: existing } = await supabase
+      .from("wishlist_items")
+      .select("id")
+      .eq("wishlist_id", wishlistId)
+      .eq("product_id", productUuid)
+      .maybeSingle();
+    if (existing) {
+      await supabase.from("wishlist_items").delete().eq("id", (existing as { id: string }).id);
+      return { inWishlist: false };
+    }
+    const { error } = await supabase
+      .from("wishlist_items")
+      .insert({ wishlist_id: wishlistId, product_id: productUuid });
+    if (error) throw new Error(error.message);
+    return { inWishlist: true };
+  },
+
+  // ---------------------------------------------------------- checkout & orders
+
+  async validateCoupon(args: { code: string; subtotal: number }): Promise<ApiResponses["validateCoupon"]> {
+    const { discount, coupon } = await couponDiscount(args.code, args.subtotal);
+    const settings = await loadSettings();
+    return {
+      code: coupon.code,
+      description: coupon.description,
+      discount,
+      deliveryFee: deliveryFor(settings, args.subtotal - discount),
+    };
+  },
+
+  async placeOrder(args: {
+    token?: string;
+    items: Array<{ productId: number; quantity: number }>;
+    fullName: string;
+    email: string;
+    phone: string;
+    street: string;
+    city: string;
+    postalCode?: string;
+    instructions?: string;
+    couponCode?: string;
+    paymentMethod?: "cod" | "online";
+  }): Promise<ApiResponses["placeOrder"]> {
+    if (args.paymentMethod === "online") {
+      throw new Error(
+        "Online payment is not connected yet. Please choose Cash on Delivery — we will announce online payment as soon as the payment provider is live.",
+      );
+    }
+    const catalog = await loadCatalog();
+    if (catalog.fromSeed) {
+      throw new Error(
+        "Checkout needs the Supabase tables first. Please run supabase/setup.sql once in the Supabase SQL Editor (see the Supabase Setup page), then try again.",
+      );
+    }
+    const me = await currentProfile();
+    const lines: Array<{ row: ProductRow; quantity: number; unitPrice: number }> = [];
+    let subtotal = 0;
+    for (const item of args.items) {
+      const row = catalog.products.find((p) => p.id === uuid(item.productId) && p.is_published);
+      if (!row) throw new Error("One of the items in your bag is no longer available.");
+      if (row.stock < item.quantity) {
+        throw new Error(`Only ${row.stock} × ${row.name} left in stock. Please adjust your bag.`);
+      }
+      const unitPrice = row.sale_price ?? row.price;
+      subtotal += unitPrice * item.quantity;
+      lines.push({ row, quantity: item.quantity, unitPrice });
+    }
+    let discount = 0;
+    let appliedCoupon: string | null = null;
+    if (args.couponCode) {
+      const result = await couponDiscount(args.couponCode, subtotal);
+      discount = result.discount;
+      appliedCoupon = result.coupon.code;
+    }
+    const settings = await loadSettings();
+    const deliveryFee = deliveryFor(settings, subtotal - discount);
+    const total = subtotal - discount + deliveryFee;
+    const orderNumber = `YJH-${Date.now().toString(36).toUpperCase()}`;
+    const { data: inserted, error } = await supabase
+      .from("orders")
+      .insert({
+        order_number: orderNumber,
+        customer_id: me?.userId ?? null,
+        customer_name: args.fullName,
+        email: args.email,
+        phone: args.phone,
+        street: args.street,
+        city: args.city,
+        postal_code: args.postalCode ?? "",
+        instructions: args.instructions ?? "",
+        subtotal,
+        discount,
+        coupon_code: appliedCoupon,
+        delivery_fee: deliveryFee,
+        total,
+        payment_method: "cod",
+        payment_status: "pay_on_delivery",
+        status: "placed",
+      })
+      .select("*")
+      .single();
+    if (error || !inserted) {
+      throw new Error(error?.message ?? "Could not save your order. Please try again.");
+    }
+    const orderRow = inserted as OrderRow;
+    const itemRows = lines.map((l) => ({
+      order_id: orderRow.id,
+      product_id: l.row.id,
+      product_name: l.row.name,
+      image_key:
+        catalog.images
+          .filter((i) => i.product_id === l.row.id)
+          .sort((a, b) => a.sort_order - b.sort_order)[0]?.image_key ?? "",
+      unit_price: l.unitPrice,
+      quantity: l.quantity,
+    }));
+    const itemsInsert = await supabase.from("order_items").insert(itemRows);
+    if (itemsInsert.error) {
+      throw new Error(`Order saved, but its items could not be recorded: ${itemsInsert.error.message}`);
+    }
+    // Best-effort stock decrement — catalogue writes are admin-only
+    // under RLS, so this may be a no-op for customers; the order itself
+    // is already saved truthfully above.
+    for (const l of lines) {
+      await supabase
+        .from("products")
+        .update({ stock: l.row.stock - l.quantity })
+        .eq("id", l.row.id);
+    }
+    invalidateCatalog();
+    const shaped = shapeOrder(orderRow, itemRows as OrderItemRow[]);
+    rememberOrder(shaped);
+    return { order: shaped };
+  },
+
+  async listMyOrders(_args: { token: string }): Promise<ApiResponses["listMyOrders"]> {
+    const me = await requireProfile();
+    return { orders: await loadOrdersWithItems({ customerId: me.userId }) };
+  },
+
+  async getOrderConfirmation(args: {
+    orderNumber: string;
+    token?: string;
+  }): Promise<ApiResponses["getOrderConfirmation"]> {
+    const { data } = await supabase
+      .from("orders")
+      .select("*")
+      .eq("order_number", args.orderNumber)
+      .maybeSingle();
+    const row = data as OrderRow | null;
+    if (!row) return { order: recallOrder(args.orderNumber) };
+    const { data: itemData } = await supabase
+      .from("order_items")
+      .select("*")
+      .eq("order_id", row.id);
+    return { order: shapeOrder(row, (itemData ?? []) as OrderItemRow[]) };
+  },
+
+  // ---------------------------------------------------------- reviews, newsletter, contact
+
+  async addReview(args: {
+    token: string;
+    productId: number;
+    rating: number;
+    title?: string;
+    body: string;
+  }): Promise<ApiResponses["addReview"]> {
+    const me = await requireProfile();
+    const { data, error } = await supabase
+      .from("reviews")
+      .insert({
+        product_id: uuid(args.productId),
+        customer_id: me.userId,
+        author_name: me.profile.full_name,
+        rating: args.rating,
+        title: args.title ?? "",
+        body: args.body,
+      })
+      .select("id")
+      .single();
+    if (error || !data) throw new Error(error?.message ?? "Could not save your review.");
+    invalidateCatalog();
+    return { id: num((data as { id: string }).id) };
+  },
+
+  async subscribeNewsletter(args: { email: string }): Promise<ApiResponses["subscribeNewsletter"]> {
+    const email = args.email.toLowerCase();
+    const { error } = await supabase
+      .from("newsletter_subscribers")
+      .insert({ email });
+    if (!error) return { ok: true as const, already: false, supabaseSaved: true };
+    if (error.code === "23505" || /duplicate|unique/i.test(error.message)) {
+      return { ok: true as const, already: true, supabaseSaved: true };
+    }
+    return { ok: true as const, already: false, supabaseSaved: false };
+  },
+
+  async submitContactMessage(args: {
+    name: string;
+    email: string;
+    subject?: string;
+    message: string;
+  }): Promise<{ ok: true }> {
+    const { error } = await supabase.from("contact_messages").insert({
+      name: args.name,
+      email: args.email,
+      subject: args.subject ?? "",
+      message: args.message,
+    });
+    if (error) {
+      // Table not created yet — keep the message in this browser's
+      // outbox (visible in Admin → Inbox on this device) rather than
+      // losing it, and never pretend it reached the database.
+      pushOutbox({
+        name: args.name,
+        email: args.email,
+        subject: args.subject ?? "",
+        message: args.message,
+      });
+    }
+    return { ok: true as const };
+  },
+
+  // ---------------------------------------------------------- Supabase status & sync
+
+  async getSupabaseStatus(_args?: Record<string, never>): Promise<ApiResponses["getSupabaseStatus"]> {
+    let authReachable = false;
+    try {
+      const res = await fetch(`${SUPABASE_URL}/auth/v1/health`, {
+        headers: { apikey: (import.meta.env.VITE_SUPABASE_ANON_KEY as string) ?? "" },
+      });
+      authReachable = res.ok;
+    } catch {
+      authReachable = false;
+    }
+    const tables: SupabaseStatus["tables"] = [];
+    for (const name of SUPABASE_TABLES) {
+      const { count, error } = await supabase
+        .from(name)
+        .select("*", { count: "exact", head: true });
+      tables.push({ name, exists: !error, rows: error ? null : (count ?? 0) });
+    }
+    // contact_messages is an extra table used by the standalone build.
+    const extra = await supabase.from("contact_messages").select("*", { count: "exact", head: true });
+    tables.push({ name: "contact_messages", exists: !extra.error, rows: extra.error ? null : (extra.count ?? 0) });
+    const schemaReady = tables.every((t) => t.exists);
+    const missing = tables.filter((t) => !t.exists).map((t) => t.name);
+    return {
+      projectUrl: SUPABASE_URL,
+      projectRef: SUPABASE_PROJECT_REF,
+      reachable: authReachable || tables.some((t) => t.exists),
+      authReachable,
+      schemaReady,
+      tables,
+      message: !authReachable && !tables.some((t) => t.exists)
+        ? "The Supabase project could not be reached from the store right now."
+        : schemaReady
+          ? "Connected — all Supabase tables are live and the store syncs to them."
+          : `Connected to the project, but ${missing.length} table${missing.length === 1 ? " is" : "s are"} not created yet (${missing.join(", ")}). Run the one-time setup SQL below in the Supabase SQL Editor to finish the connection.`,
+    };
+  },
+
+  async getSupabaseSetupSql(_args?: Record<string, never>): Promise<ApiResponses["getSupabaseSetupSql"]> {
+    return { sql: SUPABASE_SETUP_SQL };
+  },
+
+  async syncCatalogToSupabase(_args?: Record<string, never>): Promise<ApiResponses["syncCatalogToSupabase"]> {
+    const status = await api.getSupabaseStatus();
+    const results: ApiResponses["syncCatalogToSupabase"]["results"] = [];
+    if (!status.schemaReady) {
+      for (const t of status.tables) {
+        results.push({
+          table: t.name,
+          attempted: 0,
+          saved: 0,
+          note: t.exists ? "Table exists." : "Table not created yet — the setup SQL creates and seeds it.",
+        });
+      }
+      return {
+        schemaReady: false,
+        results,
+        message:
+          "The Supabase tables do not exist yet, so there is nothing to sync into. Run the setup SQL once in the Supabase SQL Editor — it creates every table and seeds the full catalogue (7 categories, 16 pieces) in the same run.",
+      };
+    }
+    const push = async (
+      table: string,
+      rows: Array<Record<string, unknown>>,
+      onConflict: string,
+    ) => {
+      if (rows.length === 0) {
+        results.push({ table, attempted: 0, saved: 0, note: "Nothing to sync." });
+        return;
+      }
+      const { error } = await supabase.from(table).upsert(rows, { onConflict, ignoreDuplicates: true });
+      results.push({
+        table,
+        attempted: rows.length,
+        saved: error ? 0 : rows.length,
+        note: error
+          ? `Write blocked: ${error.message} (catalogue writes are admin-only under RLS — the setup SQL seed is the supported path).`
+          : "Present in Supabase.",
+      });
+    };
+    await push(
+      "categories",
+      SEED_CATEGORIES.map((c, i) => ({
+        slug: c.slug, name: c.name, description: c.description, image_key: c.imageKey, sort_order: i,
+      })),
+      "slug",
+    );
+    const { data: sbCats } = await supabase.from("categories").select("id,slug");
+    const catIdBySlug = new Map(((sbCats ?? []) as Array<{ id: string; slug: string }>).map((c) => [c.slug, c.id]));
+    const prodRows: Array<Record<string, unknown>> = [];
+    for (const p of SEED_PRODUCTS) {
+      const category_id = catIdBySlug.get(p.category);
+      if (!category_id) continue;
+      prodRows.push({
+        slug: p.slug, category_id, name: p.name, description: p.description,
+        material: p.material, colour: p.colour, specifications: {},
+        price: p.price, sale_price: p.salePrice, stock: p.stock,
+        is_published: true, is_featured: Boolean(p.featured), is_bestseller: Boolean(p.bestseller),
+      });
+    }
+    await push("products", prodRows, "slug");
+    const { data: sbProds } = await supabase.from("products").select("id,slug");
+    const prodIdBySlug = new Map(((sbProds ?? []) as Array<{ id: string; slug: string }>).map((p) => [p.slug, p.id]));
+    const imgRows: Array<Record<string, unknown>> = [];
+    for (const p of SEED_PRODUCTS) {
+      const pid = prodIdBySlug.get(p.slug);
+      if (!pid) continue;
+      p.images.forEach((image_key, i) => {
+        imgRows.push({ product_id: pid, image_key, alt_text: p.name, sort_order: i });
+      });
+    }
+    if (imgRows.length > 0) {
+      const { error } = await supabase.from("product_images").insert(imgRows);
+      results.push({
+        table: "product_images",
+        attempted: imgRows.length,
+        saved: error ? 0 : imgRows.length,
+        note: error ? `Write blocked: ${error.message} (admin-only under RLS).` : "Product images synced to Supabase.",
+      });
+    }
+    await push(
+      "site_settings",
+      Object.entries(SEED_SETTINGS).map(([key, value]) => ({ key, value })),
+      "key",
+    );
+    await push(
+      "coupons",
+      [{
+        code: SEED_COUPON.code, description: SEED_COUPON.description,
+        discount_type: SEED_COUPON.discountType, discount_value: SEED_COUPON.discountValue,
+        min_subtotal: SEED_COUPON.minSubtotal, is_active: SEED_COUPON.isActive,
+      }],
+      "code",
+    );
+    const blocked = results.some((r) => r.attempted > 0 && r.saved === 0);
+    return {
+      schemaReady: true,
+      results,
+      message: blocked
+        ? "Tables are live. Some catalogue writes were blocked by Row Level Security — by design only admin accounts (profiles.is_admin = true) or the SQL Editor can write the catalogue. The setup SQL seed remains the source of the catalogue in Supabase."
+        : "Catalogue verified in Supabase — categories, products, images, settings and coupons are in sync.",
+    };
+  },
+
+  // ============================================================ ADMIN
+  // Admin access is enforced by Supabase RLS (profiles.is_admin) plus a
+  // profile check in every method below. There is no public admin
+  // registration: the first admin is created by the one-time setup,
+  // which can only succeed while no admin exists AND the database
+  // allows the promotion — otherwise the owner sets is_admin = true
+  // on the profile row in the Supabase dashboard.
+
+  async adminCheckSetup(_args?: Record<string, never>): Promise<ApiResponses["adminCheckSetup"]> {
+    // Under RLS a visitor can only see their own profile, so this is a
+    // best-effort probe: it counts admins among the profiles visible to
+    // the current session. The setup action itself re-verifies.
+    const { data } = await supabase.from("profiles").select("id").eq("is_admin", true);
+    const count = (data ?? []).length;
+    return { hasAdmin: count > 0, adminCount: count };
+  },
+
+  async adminSetupFirstAdmin(args: {
+    fullName: string;
+    email: string;
+    phone: string;
+    password: string;
+  }): Promise<ApiResponses["adminSetupFirstAdmin"]> {
+    const check = await api.adminCheckSetup();
+    if (check.hasAdmin) {
+      throw new Error("An admin account already exists. Please sign in instead.");
+    }
+    const { data, error } = await supabase.auth.signUp({
+      email: args.email,
+      password: args.password,
+      options: { data: { full_name: args.fullName, phone: args.phone } },
+    });
+    if (error) throw new Error(error.message);
+    let session = data.session;
+    if (!session) {
+      const signIn = await supabase.auth.signInWithPassword({
+        email: args.email,
+        password: args.password,
+      });
+      if (signIn.error || !signIn.data.session) {
+        throw new Error("Account created — please confirm your email, then sign in as admin.");
+      }
+      session = signIn.data.session;
+    }
+    const userId = session.user.id;
+    await ensureProfileRow(userId, args.fullName, args.email, args.phone);
+    const promote = await supabase.from("profiles").update({ is_admin: true }).eq("id", userId);
+    const profile = await profileFor(userId);
+    if (promote.error || !profile?.is_admin) {
+      throw new Error(
+        "Your account was created, but Row Level Security blocked the admin promotion. " +
+          "In Supabase → Table Editor → profiles, set is_admin = true on your row, then sign in.",
+      );
+    }
+    return { token: session.access_token, admin: toAdmin(profile) };
+  },
+
+  async adminLogin(args: { email: string; password: string }): Promise<ApiResponses["adminLogin"]> {
+    const { data, error } = await supabase.auth.signInWithPassword({
+      email: args.email,
+      password: args.password,
+    });
+    if (error || !data.session) throw new Error(error?.message ?? "Sign-in failed. Please try again.");
+    const profile = await profileFor(data.session.user.id);
+    if (!profile?.is_admin) {
+      await supabase.auth.signOut();
+      throw new Error("This account does not have administrator permission.");
+    }
+    return { token: data.session.access_token, admin: toAdmin(profile) };
+  },
+
+  async adminGetSession(_args: { token: string }): Promise<ApiResponses["adminGetSession"]> {
+    const me = await currentProfile();
+    return { admin: me && me.profile.is_admin ? toAdmin(me.profile) : null };
+  },
+
+  async adminDashboard(args: { token: string }): Promise<ApiResponses["adminDashboard"]> {
+    void args;
+    await requireAdminProfile();
+    const [catalog, orders, profilesRes, subsRes, settings] = await Promise.all([
+      loadCatalog(true),
+      loadOrdersWithItems(),
+      supabase.from("profiles").select("*"),
+      supabase.from("newsletter_subscribers").select("id"),
+      loadSettings(),
+    ]);
+    void settings;
+    const profiles = (profilesRes.data ?? []) as ProfileRow[];
+    const allOrders = orders;
+    const liveOrders = allOrders.filter((o) => o.status !== "cancelled");
+    const totalRevenue = liveOrders.reduce((s, o) => s + o.total, 0);
+    const pendingOrders = allOrders.filter((o) =>
+      ["placed", "confirmed", "processing", "pending"].includes(o.status),
+    ).length;
+    const completedOrders = allOrders.filter((o) =>
+      ["delivered", "completed"].includes(o.status),
+    ).length;
+    const adminProducts = catalog.products
+      .map((p) => shapeAdminProduct(catalog, p))
+      .sort((a, b) => a.stock - b.stock);
+    const lowStock = adminProducts.filter((p) => p.stock > 0 && p.stock <= 5);
+    const outOfStock = adminProducts.filter((p) => p.stock <= 0);
+    const days: DashboardData["revenueByDay"] = [];
+    const now = new Date();
+    for (let i = 13; i >= 0; i--) {
+      const d = new Date(now.getTime() - i * 86_400_000);
+      const key = d.toISOString().slice(0, 10);
+      const dayOrders = liveOrders.filter((o) => o.createdAt.slice(0, 10) === key);
+      days.push({
+        date: key,
+        label: d.toLocaleDateString("en-PK", { day: "numeric", month: "short" }),
+        revenue: dayOrders.reduce((s, o) => s + o.total, 0),
+        orders: dayOrders.length,
+      });
+    }
+    const statusCounts = new Map<string, number>();
+    for (const o of allOrders) statusCounts.set(o.status, (statusCounts.get(o.status) ?? 0) + 1);
+    const prodByNum = new Map(adminProducts.map((p) => [p.id, p]));
+    const catPerf = new Map<string, { unitsSold: number; revenue: number }>();
+    const prodPerf = new Map<number, { unitsSold: number; revenue: number; imageKey: string }>();
+    const cancelledIds = new Set(allOrders.filter((o) => o.status === "cancelled").map((o) => o.id));
+    for (const o of allOrders) {
+      if (cancelledIds.has(o.id)) continue;
+      for (const it of o.items) {
+        const cur = prodPerf.get(it.productId) ?? { unitsSold: 0, revenue: 0, imageKey: it.imageKey };
+        cur.unitsSold += it.quantity;
+        cur.revenue += it.unitPrice * it.quantity;
+        prodPerf.set(it.productId, cur);
+        const prod = prodByNum.get(it.productId);
+        if (prod) {
+          const cc = catPerf.get(prod.categorySlug) ?? { unitsSold: 0, revenue: 0 };
+          cc.unitsSold += it.quantity;
+          cc.revenue += it.unitPrice * it.quantity;
+          catPerf.set(prod.categorySlug, cc);
+        }
+      }
+    }
+    const { data: msgData } = await supabase.from("contact_messages").select("id");
+    const messageCount = (msgData ?? []).length + readOutbox().length;
+    return {
+      totalRevenue,
+      totalOrders: allOrders.length,
+      totalProducts: catalog.products.length,
+      totalCustomers: profiles.filter((p) => !p.is_admin).length,
+      pendingOrders,
+      completedOrders,
+      cancelledOrders: allOrders.filter((o) => o.status === "cancelled").length,
+      lowStockCount: lowStock.length + outOfStock.length,
+      outOfStockCount: outOfStock.length,
+      totalReviews: catalog.reviews.length,
+      newsletterCount: (subsRes.data ?? []).length,
+      unreadMessages: messageCount,
+      averageOrderValue: liveOrders.length ? Math.round(totalRevenue / liveOrders.length) : 0,
+      lowStockProducts: [...lowStock, ...outOfStock].slice(0, 10),
+      recentOrders: allOrders.slice(0, 8),
+      revenueByDay: days,
+      ordersByStatus: [...statusCounts.entries()].map(([status, count]) => ({ status, count })),
+      categoryPerformance: catalog.categories.map((c) => ({
+        name: c.name,
+        slug: c.slug,
+        products: catalog.products.filter((p) => p.category_id === c.id).length,
+        unitsSold: catPerf.get(c.slug)?.unitsSold ?? 0,
+        revenue: catPerf.get(c.slug)?.revenue ?? 0,
+      })),
+      topProducts: [...prodPerf.entries()]
+        .map(([productId, v]) => ({
+          productId,
+          name: prodByNum.get(productId)?.name ?? "Deleted product",
+          imageKey: v.imageKey,
+          unitsSold: v.unitsSold,
+          revenue: v.revenue,
+        }))
+        .sort((a, b) => b.revenue - a.revenue)
+        .slice(0, 5),
+    };
+  },
+
+  async adminListProducts(args: {
+    token: string;
+    search?: string;
+    categorySlug?: string;
+  }): Promise<ApiResponses["adminListProducts"]> {
+    await requireAdminProfile();
+    const catalog = await loadCatalog(true);
+    let shaped = catalog.products.map((p) => shapeAdminProduct(catalog, p));
+    if (args.categorySlug) shaped = shaped.filter((p) => p.categorySlug === args.categorySlug);
+    if (args.search) {
+      const q = args.search.toLowerCase();
+      shaped = shaped.filter((p) => p.name.toLowerCase().includes(q) || p.slug.includes(q));
+    }
+    return { products: shaped };
+  },
+
+  async adminCreateProduct(args: {
+    token: string;
+    name: string;
+    slug?: string;
+    categoryId: number;
+    description?: string;
+    material?: string;
+    colour?: string;
+    price: number;
+    salePrice?: number | null;
+    stock?: number;
+    isPublished?: boolean;
+    isFeatured?: boolean;
+    isBestseller?: boolean;
+    imageKeys?: string[];
+    specifications?: Record<string, string>;
+  }): Promise<ApiResponses["adminCreateProduct"]> {
+    await requireAdminProfile();
+    const catalog = await loadCatalog(true);
+    let slug = args.slug ? slugify(args.slug) : slugify(args.name);
+    if (catalog.products.some((p) => p.slug === slug)) slug = `${slug}-${Date.now().toString(36)}`;
+    const { data, error } = await supabase
+      .from("products")
+      .insert({
+        slug,
+        category_id: uuid(args.categoryId),
+        name: args.name,
+        description: args.description ?? "",
+        material: args.material ?? "",
+        colour: args.colour ?? "",
+        specifications: args.specifications ?? {},
+        price: args.price,
+        sale_price: args.salePrice ?? null,
+        stock: args.stock ?? 0,
+        is_published: args.isPublished ?? true,
+        is_featured: args.isFeatured ?? false,
+        is_bestseller: args.isBestseller ?? false,
+      })
+      .select("*")
+      .single();
+    if (error || !data) throw new Error(error?.message ?? "Could not create the product.");
+    const row = data as ProductRow;
+    const keys = args.imageKeys ?? [];
+    if (keys.length > 0) {
+      await supabase.from("product_images").insert(
+        keys.map((image_key, i) => ({ product_id: row.id, image_key, alt_text: args.name, sort_order: i })),
+      );
+    }
+    invalidateCatalog();
+    const fresh = await loadCatalog(true);
+    return { product: shapeAdminProduct(fresh, row) };
+  },
+
+  async adminUpdateProduct(args: {
+    token: string;
+    id: number;
+    name: string;
+    slug?: string;
+    categoryId: number;
+    description?: string;
+    material?: string;
+    colour?: string;
+    price: number;
+    salePrice?: number | null;
+    stock?: number;
+    isPublished?: boolean;
+    isFeatured?: boolean;
+    isBestseller?: boolean;
+    imageKeys?: string[];
+    specifications?: Record<string, string>;
+  }): Promise<ApiResponses["adminUpdateProduct"]> {
+    await requireAdminProfile();
+    const productUuid = uuid(args.id);
+    const { data, error } = await supabase
+      .from("products")
+      .update({
+        name: args.name,
+        ...(args.slug ? { slug: slugify(args.slug) } : {}),
+        category_id: uuid(args.categoryId),
+        description: args.description ?? "",
+        material: args.material ?? "",
+        colour: args.colour ?? "",
+        specifications: args.specifications ?? {},
+        price: args.price,
+        sale_price: args.salePrice ?? null,
+        stock: args.stock ?? 0,
+        is_published: args.isPublished ?? true,
+        is_featured: args.isFeatured ?? false,
+        is_bestseller: args.isBestseller ?? false,
+      })
+      .eq("id", productUuid)
+      .select("*")
+      .single();
+    if (error || !data) throw new Error(error?.message ?? "Could not update the product.");
+    if (args.imageKeys) {
+      await supabase.from("product_images").delete().eq("product_id", productUuid);
+      if (args.imageKeys.length > 0) {
+        await supabase.from("product_images").insert(
+          args.imageKeys.map((image_key, i) => ({
+            product_id: productUuid, image_key, alt_text: args.name, sort_order: i,
+          })),
+        );
+      }
+    }
+    invalidateCatalog();
+    const fresh = await loadCatalog(true);
+    return { product: shapeAdminProduct(fresh, data as ProductRow) };
+  },
+
+  async adminDeleteProduct(args: {
+    token: string;
+    id: number;
+  }): Promise<ApiResponses["adminDeleteProduct"]> {
+    await requireAdminProfile();
+    const productUuid = uuid(args.id);
+    const { data: used } = await supabase
+      .from("order_items")
+      .select("id")
+      .eq("product_id", productUuid)
+      .limit(1);
+    if ((used ?? []).length > 0) {
+      // Order history references this product — unpublish instead of
+      // deleting so past orders keep their meaning.
+      const { error } = await supabase
+        .from("products")
+        .update({ is_published: false })
+        .eq("id", productUuid);
+      if (error) throw new Error(error.message);
+      invalidateCatalog();
+      return { ok: true as const, unpublishedOnly: true };
+    }
+    const { error } = await supabase.from("products").delete().eq("id", productUuid);
+    if (error) throw new Error(error.message);
+    invalidateCatalog();
+    return { ok: true as const, unpublishedOnly: false };
+  },
+
+  async adminListCategories(args: { token: string }): Promise<ApiResponses["adminListCategories"]> {
+    void args;
+    await requireAdminProfile();
+    const catalog = await loadCatalog(true);
+    const counts = new Map<string, number>();
+    for (const p of catalog.products) counts.set(p.category_id, (counts.get(p.category_id) ?? 0) + 1);
+    return {
+      categories: catalog.categories.map((c): AdminCategory => ({
+        id: num(c.id),
+        slug: c.slug,
+        name: c.name,
+        description: c.description,
+        imageKey: c.image_key,
+        sortOrder: c.sort_order,
+        productCount: counts.get(c.id) ?? 0,
+      })),
+    };
+  },
+
+  async adminSaveCategory(args: {
+    token: string;
+    id?: number;
+    name: string;
+    description?: string;
+    imageKey?: string;
+    sortOrder?: number;
+  }): Promise<ApiResponses["adminSaveCategory"]> {
+    await requireAdminProfile();
+    if (args.id) {
+      const { error } = await supabase
+        .from("categories")
+        .update({
+          name: args.name,
+          description: args.description ?? "",
+          image_key: args.imageKey ?? "",
+          sort_order: args.sortOrder ?? 0,
+        })
+        .eq("id", uuid(args.id));
+      if (error) throw new Error(error.message);
+      invalidateCatalog();
+      return { id: args.id };
+    }
+    const catalog = await loadCatalog(true);
+    let slug = slugify(args.name);
+    if (catalog.categories.some((c) => c.slug === slug)) slug = `${slug}-${Date.now().toString(36)}`;
+    const { data, error } = await supabase
+      .from("categories")
+      .insert({
+        slug,
+        name: args.name,
+        description: args.description ?? "",
+        image_key: args.imageKey || "earrings-oval",
+        sort_order: args.sortOrder ?? 0,
+      })
+      .select("id")
+      .single();
+    if (error || !data) throw new Error(error?.message ?? "Could not save the category.");
+    invalidateCatalog();
+    return { id: num((data as { id: string }).id) };
+  },
+
+  async adminDeleteCategory(args: { token: string; id: number }): Promise<{ ok: true }> {
+    await requireAdminProfile();
+    const categoryUuid = uuid(args.id);
+    const catalog = await loadCatalog(true);
+    if (catalog.products.some((p) => p.category_id === categoryUuid)) {
+      throw new Error("This category still has products. Move or delete those products first.");
+    }
+    const { error } = await supabase.from("categories").delete().eq("id", categoryUuid);
+    if (error) throw new Error(error.message);
+    invalidateCatalog();
+    return { ok: true as const };
+  },
+
+  async adminListOrders(args: {
+    token: string;
+    status?: string;
+    search?: string;
+    limit?: number;
+  }): Promise<ApiResponses["adminListOrders"]> {
+    void args.token;
+    await requireAdminProfile();
+    let rows = await loadOrdersWithItems();
+    if (args.status) rows = rows.filter((o) => o.status === args.status);
+    if (args.search) {
+      const q = args.search.toLowerCase();
+      rows = rows.filter(
+        (o) =>
+          o.orderNumber.toLowerCase().includes(q) ||
+          o.customerName.toLowerCase().includes(q) ||
+          o.email.toLowerCase().includes(q) ||
+          o.phone.includes(q),
+      );
+    }
+    return { orders: rows.slice(0, args.limit ?? 100) };
+  },
+
+  async adminUpdateOrderStatus(args: {
+    token: string;
+    orderId: number;
+    status: "placed" | "confirmed" | "processing" | "shipped" | "delivered" | "cancelled" | "returned";
+    paymentStatus?: string;
+  }): Promise<ApiResponses["adminUpdateOrderStatus"]> {
+    await requireAdminProfile();
+    const orderUuid = uuid(args.orderId);
+    const { data: current } = await supabase
+      .from("orders")
+      .select("*")
+      .eq("id", orderUuid)
+      .maybeSingle();
+    const currentRow = current as OrderRow | null;
+    if (!currentRow) throw new Error("Order not found.");
+    let paymentStatus = args.paymentStatus || currentRow.payment_status;
+    if (args.status === "delivered" && currentRow.payment_method === "cod") paymentStatus = "paid";
+    if (args.status === "cancelled" && currentRow.status !== "cancelled") {
+      // Restock the items (admin catalogue writes are allowed by RLS).
+      const { data: items } = await supabase
+        .from("order_items")
+        .select("*")
+        .eq("order_id", orderUuid);
+      const catalog = await loadCatalog(true);
+      for (const it of (items ?? []) as OrderItemRow[]) {
+        const prod = catalog.products.find((p) => p.id === it.product_id);
+        if (prod) {
+          await supabase.from("products").update({ stock: prod.stock + it.quantity }).eq("id", prod.id);
+        }
+      }
+      invalidateCatalog();
+    }
+    const { data, error } = await supabase
+      .from("orders")
+      .update({ status: args.status, payment_status: paymentStatus })
+      .eq("id", orderUuid)
+      .select("*")
+      .single();
+    if (error || !data) throw new Error(error?.message ?? "Could not update the order.");
+    const { data: itemData } = await supabase
+      .from("order_items")
+      .select("*")
+      .eq("order_id", orderUuid);
+    return { order: shapeOrder(data as OrderRow, (itemData ?? []) as OrderItemRow[]) };
+  },
+
+  async adminListCustomers(args: {
+    token: string;
+    search?: string;
+  }): Promise<ApiResponses["adminListCustomers"]> {
+    void args.token;
+    await requireAdminProfile();
+    const [{ data }, orders] = await Promise.all([
+      supabase.from("profiles").select("*").order("created_at", { ascending: false }),
+      loadOrdersWithItems(),
+    ]);
+    let rows = (data ?? []) as ProfileRow[];
+    if (args.search) {
+      const q = args.search.toLowerCase();
+      rows = rows.filter(
+        (c) =>
+          c.full_name.toLowerCase().includes(q) ||
+          c.email.toLowerCase().includes(q) ||
+          c.phone.includes(q),
+      );
+    }
+    return {
+      customers: rows.map((c): AdminCustomer => {
+        const mine = orders.filter(
+          (o) => o.email === c.email && o.status !== "cancelled",
+        );
+        return {
+          id: num(c.id),
+          fullName: c.full_name,
+          email: c.email,
+          phone: c.phone,
+          isAdmin: c.is_admin,
+          orderCount: mine.length,
+          totalSpent: mine.reduce((s, o) => s + o.total, 0),
+          createdAt: c.created_at,
+        };
+      }),
+    };
+  },
+
+  async adminSetCustomerAdmin(args: {
+    token: string;
+    customerId: number;
+    isAdmin: boolean;
+  }): Promise<{ ok: true }> {
+    const me = await requireAdminProfile();
+    const targetUuid = uuid(args.customerId);
+    if (!args.isAdmin) {
+      const { data: admins } = await supabase.from("profiles").select("id").eq("is_admin", true);
+      const adminRows = (admins ?? []) as Array<{ id: string }>;
+      if (adminRows.length <= 1 && adminRows[0]?.id === targetUuid) {
+        throw new Error("You cannot remove the last admin account. Promote another admin first.");
+      }
+      if (me.userId === targetUuid) {
+        throw new Error("You cannot demote your own account while signed in. Ask another admin to do it.");
+      }
+    }
+    const { error } = await supabase
+      .from("profiles")
+      .update({ is_admin: args.isAdmin })
+      .eq("id", targetUuid);
+    if (error) throw new Error(error.message);
+    return { ok: true as const };
+  },
+
+  async adminListCoupons(args: { token: string }): Promise<ApiResponses["adminListCoupons"]> {
+    void args;
+    await requireAdminProfile();
+    const { data, error } = await supabase.from("coupons").select("*").order("created_at", { ascending: false });
+    if (error) throw new Error(error.message);
+    return {
+      coupons: ((data ?? []) as CouponRow[]).map((c): Coupon => ({
+        id: num(c.id),
+        code: c.code,
+        description: c.description,
+        discountType: c.discount_type,
+        discountValue: Number(c.discount_value),
+        minSubtotal: c.min_subtotal,
+        isActive: c.is_active,
+      })),
+    };
+  },
+
+  async adminSaveCoupon(args: {
+    token: string;
+    id?: number;
+    code: string;
+    description?: string;
+    discountType: "percent" | "fixed";
+    discountValue: number;
+    minSubtotal?: number;
+    isActive?: boolean;
+  }): Promise<ApiResponses["adminSaveCoupon"]> {
+    await requireAdminProfile();
+    const payload = {
+      code: args.code.trim().toUpperCase(),
+      description: args.description ?? "",
+      discount_type: args.discountType,
+      discount_value: args.discountValue,
+      min_subtotal: args.minSubtotal ?? 0,
+      is_active: args.isActive ?? true,
+    };
+    if (args.id) {
+      const { error } = await supabase.from("coupons").update(payload).eq("id", uuid(args.id));
+      if (error) throw new Error(error.message);
+      return { id: args.id };
+    }
+    const { data, error } = await supabase.from("coupons").insert(payload).select("id").single();
+    if (error || !data) throw new Error(error?.message ?? "Could not save the coupon.");
+    return { id: num((data as { id: string }).id) };
+  },
+
+  async adminDeleteCoupon(args: { token: string; id: number }): Promise<{ ok: true }> {
+    await requireAdminProfile();
+    const { error } = await supabase.from("coupons").delete().eq("id", uuid(args.id));
+    if (error) throw new Error(error.message);
+    return { ok: true as const };
+  },
+
+  async adminListReviews(args: { token: string }): Promise<ApiResponses["adminListReviews"]> {
+    void args;
+    await requireAdminProfile();
+    const catalog = await loadCatalog(true);
+    const nameById = new Map(catalog.products.map((p) => [p.id, p.name]));
+    return {
+      reviews: catalog.reviews.map((r): AdminReview => ({
+        id: num(r.id),
+        productId: num(r.product_id),
+        productName: nameById.get(r.product_id) ?? "—",
+        authorName: r.author_name,
+        rating: r.rating,
+        title: r.title,
+        body: r.body,
+        createdAt: r.created_at,
+      })),
+    };
+  },
+
+  async adminDeleteReview(args: { token: string; id: number }): Promise<{ ok: true }> {
+    await requireAdminProfile();
+    const { error } = await supabase.from("reviews").delete().eq("id", uuid(args.id));
+    if (error) throw new Error(error.message);
+    invalidateCatalog();
+    return { ok: true as const };
+  },
+
+  async adminListInbox(args: { token: string }): Promise<ApiResponses["adminListInbox"]> {
+    void args;
+    await requireAdminProfile();
+    const [subs, msgs] = await Promise.all([
+      supabase.from("newsletter_subscribers").select("*").order("created_at", { ascending: false }),
+      supabase.from("contact_messages").select("*").order("created_at", { ascending: false }),
+    ]);
+    const subscribers: Subscriber[] = ((subs.data ?? []) as Array<{ id: string; email: string; created_at: string }>).map(
+      (s) => ({ id: num(s.id), email: s.email, createdAt: s.created_at }),
+    );
+    const dbMessages: InboxMessage[] = ((msgs.data ?? []) as Array<{
+      id: string; name: string; email: string; subject: string; message: string; created_at: string;
+    }>).map((m) => ({
+      id: num(m.id), name: m.name, email: m.email, subject: m.subject, message: m.message, createdAt: m.created_at,
+    }));
+    const local = readOutbox().map(({ _local, ...rest }) => rest);
+    return { subscribers, messages: [...local, ...dbMessages] };
+  },
+
+  async adminGetSettings(args: { token: string }): Promise<ApiResponses["adminGetSettings"]> {
+    void args;
+    await requireAdminProfile();
+    return { settings: await loadSettings() };
+  },
+
+  async adminUpdateSettings(args: {
+    token: string;
+    settings: Record<string, string>;
+  }): Promise<{ ok: true }> {
+    await requireAdminProfile();
+    const allowed = ["store_name", "announcement", "delivery_fee", "free_delivery_above", "contact_email", "contact_phone"];
+    const rows = Object.entries(args.settings)
+      .filter(([k]) => allowed.includes(k))
+      .map(([key, value]) => ({ key, value }));
+    if (rows.length > 0) {
+      const { error } = await supabase.from("site_settings").upsert(rows, { onConflict: "key" });
+      if (error) throw new Error(error.message);
+    }
+    return { ok: true as const };
+  },
+};
+
+// ------------------------------------------------------------ response registry
+// Mirrors the action response contract the UI was typed against, so
+// `ApiResponse<typeof api, "getSession">` keeps working in this build.
+
+export interface ApiResponses {
+  getStorefront: {
+    settings: Record<string, string>;
+    categories: StorefrontCategory[];
+    featured: Product[];
+    newArrivals: Product[];
+    bestSellers: Product[];
+  };
+  listProducts: { products: Product[]; priceCeiling: number };
+  getProduct: { product: Product; reviews: Review[]; related: Product[] };
+  getProductsByIds: { products: Product[] };
+  register: { token: string; customer: SessionCustomer };
+  login: { token: string; customer: SessionCustomer };
+  logout: { ok: true };
+  getSession: { customer: SessionCustomer | null };
+  updateProfile: { customer: SessionCustomer };
+  changePassword: { ok: true };
+  requestPasswordReset: { resetToken: string | null };
+  resetPassword: { ok: true };
+  listAddresses: { addresses: Address[] };
+  addAddress: { id: number };
+  deleteAddress: { ok: true };
+  getWishlist: { products: Product[]; productIds: number[] };
+  toggleWishlist: { inWishlist: boolean };
+  validateCoupon: { code: string; description: string; discount: number; deliveryFee: number };
+  placeOrder: { order: Order };
+  listMyOrders: { orders: Order[] };
+  getOrderConfirmation: { order: Order | null };
+  addReview: { id: number };
+  subscribeNewsletter: { ok: true; already: boolean; supabaseSaved: boolean };
+  submitContactMessage: { ok: true };
+  getSupabaseStatus: SupabaseStatus;
+  getSupabaseSetupSql: { sql: string };
+  syncCatalogToSupabase: {
+    schemaReady: boolean;
+    results: Array<{ table: string; attempted: number; saved: number; note: string }>;
+    message: string;
+  };
+  adminCheckSetup: { hasAdmin: boolean; adminCount: number };
+  adminSetupFirstAdmin: { token: string; admin: AdminSession };
+  adminLogin: { token: string; admin: AdminSession };
+  adminGetSession: { admin: AdminSession | null };
+  adminDashboard: DashboardData;
+  adminListProducts: { products: AdminProduct[] };
+  adminCreateProduct: { product: AdminProduct };
+  adminUpdateProduct: { product: AdminProduct };
+  adminDeleteProduct: { ok: true; unpublishedOnly: boolean };
+  adminListCategories: { categories: AdminCategory[] };
+  adminSaveCategory: { id: number };
+  adminDeleteCategory: { ok: true };
+  adminListOrders: { orders: Order[] };
+  adminUpdateOrderStatus: { order: Order };
+  adminListCustomers: { customers: AdminCustomer[] };
+  adminSetCustomerAdmin: { ok: true };
+  adminListCoupons: { coupons: Coupon[] };
+  adminSaveCoupon: { id: number };
+  adminDeleteCoupon: { ok: true };
+  adminListReviews: { reviews: AdminReview[] };
+  adminDeleteReview: { ok: true };
+  adminListInbox: { subscribers: Subscriber[]; messages: InboxMessage[] };
+  adminGetSettings: { settings: Record<string, string> };
+  adminUpdateSettings: { ok: true };
+  seedCatalog: { seeded: boolean; products: number };
+}
+
+export type ApiResponse<_A, K extends keyof ApiResponses> = ApiResponses[K];
