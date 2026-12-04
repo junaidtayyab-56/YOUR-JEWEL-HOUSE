@@ -181,6 +181,22 @@ export interface DashboardData {
   topProducts: Array<{ productId: number; name: string; imageKey: string; unitsSold: number; revenue: number }>;
 }
 
+export interface Story {
+  id: number;
+  title: string;
+  caption: string;
+  mediaType: "image" | "video";
+  mediaKey: string;
+  mediaUrl: string;
+  mediaBlobKey: string | null;
+  linkType: "none" | "product" | "category";
+  linkSlug: string;
+  linkLabel: string;
+  isPublished: boolean;
+  sortOrder: number;
+  createdAt: string;
+}
+
 export interface SupabaseTableStatus {
   name: string;
   exists: boolean;
@@ -193,6 +209,7 @@ export interface SupabaseStatus {
   reachable: boolean;
   authReachable: boolean;
   schemaReady: boolean;
+  placeOrderReady: boolean;
   tables: SupabaseTableStatus[];
   message: string;
 }
