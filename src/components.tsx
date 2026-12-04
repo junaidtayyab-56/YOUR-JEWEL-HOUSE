@@ -1,0 +1,613 @@
+// Shared building blocks: header, footer, product card, rating stars,
+// newsletter form and small UI atoms used across the store.
+
+import { useState, type FormEvent, type ReactNode } from "react";
+import { useMutation, useQuery } from "@tanstack/react-query";
+import {
+AtSign,
+ChevronRight,
+Heart,
+Menu,
+Search,
+ShoppingBag,
+Star,
+User,
+X,
+} from "lucide-react";
+import { api } from "./api";
+import { FIELDS } from "./fields";
+import { img } from "./images";
+import {
+effectivePrice,
+formatRs,
+useStore,
+type Product,
+} from "./context/store";
+
+// ------------------------------------------------------------------ atoms
+
+export function Stars({ value, size = 13 }: { value: number; size?: number }) {
+  return (
+    <span
+      className="inline-flex items-center gap-0.5"
+      aria-label={`Rated ${value.toFixed(1)} out of 5`}
+    >
+      {[1, 2, 3, 4, 5].map((i) => (
+        <Star
+          key={i}
+          size={size}
+          className={
+            i <= Math.round(value)
+              ? "fill-[#c5a46d] text-[#c5a46d]"
+              : "text-[#d8d0c0]"
+          }
+        />
+      ))}
+    </span>
+  );
+}
+
+export function Price({
+  product,
+  large = false,
+}: {
+  product: Product;
+  large?: boolean;
+}) {
+  const eff = effectivePrice(product);
+  return (
+    <span className="inline-flex flex-wrap items-baseline gap-x-2">
+      <span
+        className={
+          large
+            ? "font-display text-3xl font-medium text-[#29251f]"
+            : "text-[15px] font-medium tracking-wide text-[#29251f]"
+        }
+      >
+        {formatRs(eff)}
+      </span>
+      {product.salePrice != null && (
+        <span
+          className={
+            large
+              ? "text-lg text-[#81796e] line-through"
+              : "text-[13px] text-[#81796e] line-through"
+          }
+        >
+          {formatRs(product.price)}
+        </span>
+      )}
+      {product.salePrice != null && (
+        <span className="text-[11px] font-medium uppercase tracking-[0.14em] text-[#a98850]">
+          Save {formatRs(product.price - product.salePrice)}
+        </span>
+      )}
+    </span>
+  );
+}
+
+export function Eyebrow({ children }: { children: ReactNode }) {
+  return (
+    <p className="text-[11px] font-medium uppercase tracking-[0.28em] text-[#a98850]">
+      {children}
+    </p>
+  );
+}
+
+export function SectionHeading({
+  eyebrow,
+  title,
+  action,
+}: {
+  eyebrow: string;
+  title: string;
+  action?: ReactNode;
+}) {
+  return (
+    <div className="mb-8 flex flex-wrap items-end justify-between gap-4">
+      <div>
+        <Eyebrow>{eyebrow}</Eyebrow>
+        <h2 className="font-display mt-2 text-3xl font-medium text-[#29251f] sm:text-4xl">
+          {title}
+        </h2>
+      </div>
+      {action}
+    </div>
+  );
+}
+
+export function SkeletonCard() {
+  return (
+    <div aria-hidden className="animate-pulse">
+      <div className="aspect-[4/5] bg-[#f1ede5]" />
+      <div className="mt-3 h-3 w-2/3 bg-[#f1ede5]" />
+      <div className="mt-2 h-3 w-1/3 bg-[#f1ede5]" />
+    </div>
+  );
+}
+
+// ------------------------------------------------------------ product card
+
+export function ProductCard({ product }: { product: Product }) {
+  const { navigate, addToCart, wishlistIds, toggleWishlist } = useStore();
+  const inWishlist = wishlistIds.includes(product.id);
+  const soldOut = product.stock <= 0;
+  return (
+    <article className="group fade-in">
+      <div className="relative overflow-hidden bg-[#f1ede5]">
+        <button
+          type="button"
+          aria-label={`View ${product.name}`}
+          onClick={() => navigate({ name: "product", slug: product.slug })}
+          className="block w-full cursor-pointer"
+        >
+          <img
+            src={img(product.images[0])}
+            alt={product.name}
+            loading="lazy"
+            className="aspect-[4/5] w-full object-cover transition-transform duration-700 group-hover:scale-[1.04]"
+          />
+        </button>
+        {product.salePrice != null && !soldOut && (
+          <span className="absolute left-3 top-3 bg-[#29251f] px-2 py-1 text-[10px] font-medium uppercase tracking-[0.16em] text-[#faf8f4]">
+            Sale
+          </span>
+        )}
+        {soldOut && (
+          <span className="absolute left-3 top-3 bg-[#81796e] px-2 py-1 text-[10px] font-medium uppercase tracking-[0.16em] text-white">
+            Sold out
+          </span>
+        )}
+        <button
+          type="button"
+          aria-label={
+            inWishlist
+              ? `Remove ${product.name} from wishlist`
+              : `Add ${product.name} to wishlist`
+          }
+          aria-pressed={inWishlist}
+          onClick={() => toggleWishlist(product)}
+          className="absolute right-3 top-3 flex h-9 w-9 items-center justify-center rounded-full bg-white/90 shadow-sm transition hover:bg-white"
+        >
+          <Heart
+            size={17}
+            className={inWishlist ? "fill-[#c5a46d] text-[#c5a46d]" : "text-[#29251f]"}
+          />
+        </button>
+        {!soldOut && (
+          <button
+            type="button"
+            onClick={() => addToCart(product.id)}
+            className="absolute inset-x-0 bottom-0 translate-y-0 bg-[#29251f]/90 py-3 text-[11px] font-medium uppercase tracking-[0.2em] text-[#faf8f4] backdrop-blur transition hover:bg-[#29251f] sm:translate-y-full sm:group-hover:translate-y-0"
+          >
+            Add to Bag
+          </button>
+        )}
+      </div>
+      <button
+        type="button"
+        onClick={() => navigate({ name: "product", slug: product.slug })}
+        className="mt-3 block w-full cursor-pointer text-left"
+      >
+        <p className="text-[10px] uppercase tracking-[0.2em] text-[#81796e]">
+          {product.categoryName}
+        </p>
+        <h3 className="font-display mt-1 text-[19px] font-medium leading-snug text-[#29251f]">
+          {product.name}
+        </h3>
+        <span className="mt-1 flex items-center gap-2">
+          <Price product={product} />
+          {product.ratingCount > 0 && (
+            <span className="inline-flex items-center gap-1 text-xs text-[#81796e]">
+              <Stars value={product.ratingAvg} />({product.ratingCount})
+            </span>
+          )}
+        </span>
+      </button>
+    </article>
+  );
+}
+
+// ------------------------------------------------------------------ header
+
+const NAV: Array<{ label: string; category?: string }> = [
+  { label: "Shop All" },
+  { label: "Earrings", category: "earrings" },
+  { label: "Necklaces", category: "necklaces" },
+  { label: "Rings", category: "rings" },
+  { label: "Bangles", category: "bangles" },
+  { label: "Sets", category: "jewellery-sets" },
+  { label: "Anklets", category: "anklets" },
+];
+
+export function Header() {
+  const { navigate, route, cartCount, wishlistIds, isSignedIn, customer } =
+    useStore();
+  const storefront = useQuery({
+    queryKey: ["storefront"],
+    queryFn: () => api.getStorefront({}),
+  });
+  const settings = storefront.data?.settings ?? {};
+  const [menuOpen, setMenuOpen] = useState(false);
+  const [searchOpen, setSearchOpen] = useState(false);
+  const [query, setQuery] = useState("");
+
+  const submitSearch = (e: FormEvent) => {
+    e.preventDefault();
+    setMenuOpen(false);
+    setSearchOpen(false);
+    navigate({ name: "shop", search: query.trim() || undefined });
+  };
+
+  return (
+    <header className="sticky top-0 z-40">
+      <div className="bg-[#29251f] px-4 py-2 text-center">
+        <p className="text-[11px] font-light uppercase tracking-[0.22em] text-[#e8e2d8]">
+          {settings["announcement"] ??
+            "Complimentary delivery across Pakistan on orders over Rs. 5,000"}
+        </p>
+      </div>
+      <div className="border-b border-[#e8e2d8] bg-[#faf8f4]/95 pt-safe backdrop-blur">
+        <div className="mx-auto flex max-w-7xl items-center justify-between gap-2 px-4 py-3 sm:px-6">
+          <div className="flex items-center gap-1 sm:gap-2">
+            <button
+              type="button"
+              aria-label="Open menu"
+              onClick={() => setMenuOpen(true)}
+              className="flex h-10 w-10 items-center justify-center lg:hidden"
+            >
+              <Menu size={21} />
+            </button>
+            <button
+              type="button"
+              aria-label="Search the collection"
+              onClick={() => setSearchOpen((v) => !v)}
+              className="flex h-10 w-10 items-center justify-center"
+            >
+              <Search size={19} />
+            </button>
+          </div>
+
+          <button
+            type="button"
+            onClick={() => navigate({ name: "home" })}
+            className="cursor-pointer text-center"
+            aria-label="YOUR JEWEL HOUSE — home"
+          >
+            <span className="font-display block text-[21px] font-semibold uppercase leading-none tracking-[0.18em] text-[#29251f] sm:text-2xl">
+              {settings["store_name"] ?? "YOUR JEWEL HOUSE"}
+            </span>
+            <span className="mt-1 block text-[9px] uppercase tracking-[0.42em] text-[#a98850]">
+              Fine Artificial Jewellery
+            </span>
+          </button>
+
+          <div className="flex items-center gap-1 sm:gap-2">
+            <button
+              type="button"
+              aria-label={isSignedIn ? `Account of ${customer?.fullName ?? ""}` : "Sign in"}
+              onClick={() =>
+                navigate(isSignedIn ? { name: "account" } : { name: "login" })
+              }
+              className="flex h-10 w-10 items-center justify-center"
+            >
+              <User size={19} />
+            </button>
+            <button
+              type="button"
+              aria-label={`Wishlist, ${wishlistIds.length} items`}
+              onClick={() => navigate({ name: "wishlist" })}
+              className="relative flex h-10 w-10 items-center justify-center"
+            >
+              <Heart size={19} />
+              {wishlistIds.length > 0 && (
+                <span className="absolute right-0.5 top-0.5 flex h-4 min-w-4 items-center justify-center rounded-full bg-[#c5a46d] px-1 text-[10px] font-semibold text-white">
+                  {wishlistIds.length}
+                </span>
+              )}
+            </button>
+            <button
+              type="button"
+              aria-label={`Shopping bag, ${cartCount} items`}
+              onClick={() => navigate({ name: "cart" })}
+              className="relative flex h-10 w-10 items-center justify-center"
+            >
+              <ShoppingBag size={19} />
+              {cartCount > 0 && (
+                <span className="absolute right-0.5 top-0.5 flex h-4 min-w-4 items-center justify-center rounded-full bg-[#c5a46d] px-1 text-[10px] font-semibold text-white">
+                  {cartCount}
+                </span>
+              )}
+            </button>
+          </div>
+        </div>
+
+        <nav aria-label="Categories" className="hidden justify-center gap-8 pb-3 lg:flex">
+          {NAV.map((item) => (
+            <button
+              key={item.label}
+              type="button"
+              onClick={() =>
+                navigate({ name: "shop", category: item.category })
+              }
+              className={`text-[11px] font-medium uppercase tracking-[0.22em] transition hover:text-[#a98850] ${
+                route.name === "shop" && route.category === item.category
+                  ? "text-[#a98850]"
+                  : "text-[#29251f]"
+              }`}
+            >
+              {item.label}
+            </button>
+          ))}
+        </nav>
+
+        {searchOpen && (
+          <form
+            onSubmit={submitSearch}
+            className="border-t border-[#e8e2d8] px-4 py-3"
+            role="search"
+          >
+            <div className="mx-auto flex max-w-xl items-center gap-2">
+              <label htmlFor="site-search" className="sr-only">
+                Search jewellery
+              </label>
+              <input
+                id="site-search"
+                value={query}
+                onChange={(e) => setQuery(e.target.value)}
+                placeholder="Search earrings, necklaces, sets…"
+                className="h-11 flex-1 border border-[#e8e2d8] bg-white px-4 text-sm outline-none placeholder:text-[#81796e] focus:border-[#c5a46d]"
+              />
+              <button
+                type="submit"
+                className="h-11 bg-[#29251f] px-5 text-[11px] font-medium uppercase tracking-[0.18em] text-[#faf8f4]"
+              >
+                Search
+              </button>
+            </div>
+          </form>
+        )}
+      </div>
+
+      {menuOpen && (
+        <div className="fixed inset-0 z-50 lg:hidden">
+          <div
+            className="absolute inset-0 bg-[#29251f]/40"
+            onClick={() => setMenuOpen(false)}
+          />
+          <div className="absolute inset-y-0 left-0 flex w-[84%] max-w-xs flex-col bg-[#faf8f4] shadow-xl">
+            <div className="flex items-center justify-between border-b border-[#e8e2d8] px-5 py-4 pt-safe">
+              <span className="font-display text-lg font-semibold uppercase tracking-[0.16em]">
+                Menu
+              </span>
+              <button
+                type="button"
+                aria-label="Close menu"
+                onClick={() => setMenuOpen(false)}
+                className="flex h-10 w-10 items-center justify-center"
+              >
+                <X size={20} />
+              </button>
+            </div>
+            <nav aria-label="Mobile" className="flex flex-col px-5 py-4">
+              {NAV.map((item) => (
+                <button
+                  key={item.label}
+                  type="button"
+                  onClick={() => {
+                    setMenuOpen(false);
+                    navigate({ name: "shop", category: item.category });
+                  }}
+                  className="flex items-center justify-between border-b border-[#f1ede5] py-3.5 text-left text-sm uppercase tracking-[0.18em]"
+                >
+                  {item.label}
+                  <ChevronRight size={15} className="text-[#c5a46d]" />
+                </button>
+              ))}
+              <button
+                type="button"
+                onClick={() => {
+                  setMenuOpen(false);
+                  navigate(isSignedIn ? { name: "account" } : { name: "login" });
+                }}
+                className="flex items-center justify-between border-b border-[#f1ede5] py-3.5 text-left text-sm uppercase tracking-[0.18em]"
+              >
+                {isSignedIn ? "My Account" : "Sign In"}
+                <ChevronRight size={15} className="text-[#c5a46d]" />
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setMenuOpen(false);
+                  navigate({ name: "info", page: "about" });
+                }}
+                className="flex items-center justify-between py-3.5 text-left text-sm uppercase tracking-[0.18em]"
+              >
+                Our Story
+                <ChevronRight size={15} className="text-[#c5a46d]" />
+              </button>
+            </nav>
+          </div>
+        </div>
+      )}
+    </header>
+  );
+}
+
+// ------------------------------------------------------------------ footer
+
+export function NewsletterForm({ tone = "light" }: { tone?: "light" | "dark" }) {
+  const [email, setEmail] = useState("");
+  const [done, setDone] = useState<string | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const subscribe = useMutation({
+    mutationFn: () => api.subscribeNewsletter({ email: email.trim() }),
+    onSuccess: (res) => {
+      setDone(
+        res.already
+          ? "You are already on the list — welcome back."
+          : "Thank you. You are on the list.",
+      );
+      setEmail("");
+    },
+    onError: (err) =>
+      setError(err instanceof Error ? err.message : "Please check the email and try again."),
+  });
+  if (done) {
+    return (
+      <p className={tone === "dark" ? "text-sm text-[#e8e2d8]" : "text-sm text-[#29251f]"}>
+        {done}
+      </p>
+    );
+  }
+  return (
+    <div className="w-full max-w-md">
+    <form
+      onSubmit={(e: FormEvent) => {
+        e.preventDefault();
+        if (!email.trim()) {
+          setError("Please enter your email address to subscribe.");
+          return;
+        }
+        setError(null);
+        subscribe.mutate();
+      }}
+      className="flex w-full"
+    >
+      <label htmlFor={tone === "dark" ? "nl-dark" : "nl-light"} className="sr-only">
+        Email address for newsletter
+      </label>
+      <input
+        id={tone === "dark" ? "nl-dark" : "nl-light"}
+        {...FIELDS.subscribeNewsletter.email}
+        type="email"
+        required
+        value={email}
+        onChange={(e) => setEmail(e.target.value)}
+        placeholder="Your email address"
+        className={
+          tone === "dark"
+            ? "h-12 flex-1 border border-[#4a443b] bg-transparent px-4 text-sm text-[#faf8f4] outline-none placeholder:text-[#81796e] focus:border-[#c5a46d]"
+            : "h-12 flex-1 border border-[#e8e2d8] bg-white px-4 text-sm outline-none placeholder:text-[#81796e] focus:border-[#c5a46d]"
+        }
+      />
+      <button
+        type="submit"
+        disabled={subscribe.isPending}
+        className="h-12 shrink-0 bg-[#c5a46d] px-5 text-[11px] font-semibold uppercase tracking-[0.18em] text-white transition hover:bg-[#a98850] disabled:opacity-60"
+      >
+        {subscribe.isPending ? "Joining…" : "Subscribe"}
+      </button>
+    </form>
+    {error && (
+      <p role="alert" className={`mt-2 text-left text-xs ${tone === "dark" ? "text-[#e8b4a6]" : "text-[#9c3d2e]"}`}>
+        {error}
+      </p>
+    )}
+    </div>
+  );
+}
+
+export function Footer() {
+  const { navigate } = useStore();
+  const storefront = useQuery({
+    queryKey: ["storefront"],
+    queryFn: () => api.getStorefront({}),
+  });
+  const settings = storefront.data?.settings ?? {};
+  const categories = storefront.data?.categories ?? [];
+
+  const linkCls =
+    "block py-1.5 text-left text-sm font-light text-[#cbbfa9] transition hover:text-white";
+  return (
+    <footer className="bg-[#29251f] text-[#faf8f4]">
+      <div className="mx-auto grid max-w-7xl gap-10 px-4 py-14 sm:px-6 md:grid-cols-2 lg:grid-cols-4">
+        <div>
+          <p className="font-display text-xl font-semibold uppercase tracking-[0.18em]">
+            {settings["store_name"] ?? "YOUR JEWEL HOUSE"}
+          </p>
+          <p className="mt-1 text-[9px] uppercase tracking-[0.42em] text-[#c5a46d]">
+            Fine Artificial Jewellery
+          </p>
+          <p className="mt-4 max-w-xs text-sm font-light leading-relaxed text-[#cbbfa9]">
+            Premium artificial jewellery, designed in Pakistan and finished by
+            hand — elegance that belongs to every day, not only occasions.
+          </p>
+          <div className="mt-5 flex gap-3">
+            <a
+              href="https://www.instagram.com"
+              target="_blank"
+              rel="noreferrer"
+              aria-label="YOUR JEWEL HOUSE on Instagram"
+              className="flex h-10 w-10 items-center justify-center border border-[#4a443b] transition hover:border-[#c5a46d]"
+            >
+              <AtSign size={17} />
+            </a>
+          </div>
+        </div>
+        <nav aria-label="Shop">
+          <p className="text-[11px] font-medium uppercase tracking-[0.26em] text-[#c5a46d]">
+            Shop
+          </p>
+          <div className="mt-3">
+            {categories.map((c) => (
+              <button
+                key={c.slug}
+                type="button"
+                className={linkCls}
+                onClick={() => navigate({ name: "shop", category: c.slug })}
+              >
+                {c.name}
+              </button>
+            ))}
+          </div>
+        </nav>
+        <nav aria-label="Customer care">
+          <p className="text-[11px] font-medium uppercase tracking-[0.26em] text-[#c5a46d]">
+            Customer Care
+          </p>
+          <div className="mt-3">
+            <button type="button" className={linkCls} onClick={() => navigate({ name: "info", page: "faq" })}>FAQs</button>
+            <button type="button" className={linkCls} onClick={() => navigate({ name: "info", page: "shipping" })}>Shipping Policy</button>
+            <button type="button" className={linkCls} onClick={() => navigate({ name: "info", page: "returns" })}>Return &amp; Exchange</button>
+            <button type="button" className={linkCls} onClick={() => navigate({ name: "info", page: "contact" })}>Contact Us</button>
+            <button type="button" className={linkCls} onClick={() => navigate({ name: "account" })}>Track My Order</button>
+            <button type="button" className={linkCls} onClick={() => navigate({ name: "supabase" })}>Supabase Setup</button>
+            <button type="button" className={linkCls} onClick={() => navigate({ name: "deploy" })}>GitHub &amp; Vercel Deploy</button>
+            <button type="button" className={linkCls} onClick={() => navigate({ name: "admin-login" })}>Admin Panel</button>
+          </div>
+        </nav>
+        <div>
+          <p className="text-[11px] font-medium uppercase tracking-[0.26em] text-[#c5a46d]">
+            The Inner Circle
+          </p>
+          <p className="mt-3 text-sm font-light leading-relaxed text-[#cbbfa9]">
+            New collections, private previews and 10% off your first order with
+            code <span className="text-white">WELCOME10</span>.
+          </p>
+          <div className="mt-4">
+            <NewsletterForm tone="dark" />
+          </div>
+          <p className="mt-5 text-sm font-light text-[#cbbfa9]">
+            {settings["contact_email"] ?? "care@yourjewelhouse.pk"}
+            <br />
+            {settings["contact_phone"] ?? ""}
+          </p>
+        </div>
+      </div>
+      <div className="border-t border-[#4a443b]">
+        <div className="mx-auto flex max-w-7xl flex-wrap items-center justify-between gap-3 px-4 py-5 text-xs font-light text-[#81796e] sm:px-6">
+          <p>
+            © {new Date().getFullYear()} {settings["store_name"] ?? "YOUR JEWEL HOUSE"}.
+            All prices in PKR (Rs.).
+          </p>
+          <div className="flex gap-5">
+            <button type="button" className="transition hover:text-white" onClick={() => navigate({ name: "info", page: "privacy" })}>Privacy Policy</button>
+            <button type="button" className="transition hover:text-white" onClick={() => navigate({ name: "info", page: "terms" })}>Terms &amp; Conditions</button>
+            <button type="button" className="transition hover:text-white" onClick={() => navigate({ name: "info", page: "about" })}>About Us</button>
+          </div>
+        </div>
+      </div>
+    </footer>
+  );
+}
