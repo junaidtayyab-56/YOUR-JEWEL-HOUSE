@@ -174,6 +174,25 @@ create table if not exists public.site_settings (
   value text not null
 );
 
+-- Homepage stories (Instagram-style). Media lives in the public
+-- story-media bucket (media_url) or names a store picture key
+-- (media_key). Stories never expire automatically: they stay public
+-- while published, and only an admin hide or delete removes them.
+create table if not exists public.stories (
+  id uuid primary key default gen_random_uuid(),
+  title text not null,
+  caption text not null default '',
+  media_type text not null default 'image' check (media_type in ('image', 'video')),
+  media_key text not null default '',
+  media_url text not null default '',
+  link_type text not null default 'none' check (link_type in ('none', 'product', 'category')),
+  link_slug text not null default '',
+  is_published boolean not null default true,
+  sort_order integer not null default 0,
+  created_at timestamptz not null default now(),
+  updated_at timestamptz not null default now()
+);
+
 -- ---------------------------------------------------------- updated_at trigger
 create or replace function public.touch_updated_at()
 returns trigger language plpgsql as $$
@@ -186,7 +205,7 @@ $$;
 do $$
 declare t text;
 begin
-  foreach t in array array['profiles','categories','products','addresses','wishlists','orders','coupons']
+  foreach t in array array['profiles','categories','products','addresses','wishlists','orders','coupons','stories']
   loop
     execute format('drop trigger if exists %I on public.%I', 'touch_' || t, t);
     execute format('create trigger %I before update on public.%I for each row execute function public.touch_updated_at()', 'touch_' || t, t);
@@ -238,6 +257,7 @@ alter table public.reviews enable row level security;
 alter table public.coupons enable row level security;
 alter table public.newsletter_subscribers enable row level security;
 alter table public.site_settings enable row level security;
+alter table public.stories enable row level security;
 
 -- profiles: own row only (admins see all)
 drop policy if exists profiles_select_own on public.profiles;
@@ -388,6 +408,14 @@ drop policy if exists site_settings_admin_write on public.site_settings;
 create policy site_settings_admin_write on public.site_settings
   for all using (public.is_admin()) with check (public.is_admin());
 
+-- stories: public read of published stories only; admin write
+drop policy if exists stories_public_read on public.stories;
+create policy stories_public_read on public.stories
+  for select using (is_published);
+drop policy if exists stories_admin_write on public.stories;
+create policy stories_admin_write on public.stories
+  for all using (public.is_admin()) with check (public.is_admin());
+
 -- ============================================================
 -- STORAGE — public image buckets, admin-only writes
 -- ============================================================
@@ -395,26 +423,27 @@ insert into storage.buckets (id, name, public)
 values
   ('product-images', 'product-images', true),
   ('category-images', 'category-images', true),
-  ('brand-assets', 'brand-assets', true)
+  ('brand-assets', 'brand-assets', true),
+  ('story-media', 'story-media', true)
 on conflict (id) do nothing;
 
 drop policy if exists yjh_images_public_read on storage.objects;
 create policy yjh_images_public_read on storage.objects
-  for select using (bucket_id in ('product-images', 'category-images', 'brand-assets'));
+  for select using (bucket_id in ('product-images', 'category-images', 'brand-assets', 'story-media'));
 drop policy if exists yjh_images_admin_insert on storage.objects;
 create policy yjh_images_admin_insert on storage.objects
   for insert with check (
-    bucket_id in ('product-images', 'category-images', 'brand-assets') and public.is_admin()
+    bucket_id in ('product-images', 'category-images', 'brand-assets', 'story-media') and public.is_admin()
   );
 drop policy if exists yjh_images_admin_update on storage.objects;
 create policy yjh_images_admin_update on storage.objects
   for update using (
-    bucket_id in ('product-images', 'category-images', 'brand-assets') and public.is_admin()
+    bucket_id in ('product-images', 'category-images', 'brand-assets', 'story-media') and public.is_admin()
   );
 drop policy if exists yjh_images_admin_delete on storage.objects;
 create policy yjh_images_admin_delete on storage.objects
   for delete using (
-    bucket_id in ('product-images', 'category-images', 'brand-assets') and public.is_admin()
+    bucket_id in ('product-images', 'category-images', 'brand-assets', 'story-media') and public.is_admin()
   );
 
 -- ============================================================
@@ -550,28 +579,164 @@ $$;
 revoke all on function public.decrement_stock(text, integer) from public;
 grant execute on function public.decrement_stock(text, integer) to anon, authenticated;
 
+-- ------------------------------------------------- release stock
+-- Companion to decrement_stock: puts units back. Order placement
+-- only calls this to undo a reservation when a later step of the
+-- fallback path fails, so a failed order never keeps stock.
+create or replace function public.release_stock(p_slug text, p_qty integer)
+returns boolean
+language plpgsql
+security definer
+set search_path = public
+as $$
+declare
+  updated_rows integer;
+begin
+  if p_qty is null or p_qty <= 0 then
+    return false;
+  end if;
+  update public.products
+     set stock = stock + p_qty
+   where slug = p_slug;
+  get diagnostics updated_rows = row_count;
+  return updated_rows = 1;
+end;
+$$;
+
+revoke all on function public.release_stock(text, integer) from public;
+grant execute on function public.release_stock(text, integer) to anon, authenticated;
+
+-- --------------------------------------- atomic order placement
+-- place_order is the one safe way to place an order. In a SINGLE
+-- transaction it locks every ordered product row, verifies that
+-- live stock covers every line, prices the order from the products
+-- table itself, decrements stock, and only then inserts the order
+-- and its items. If any line's quantity exceeds the available
+-- stock it raises INSUFFICIENT_STOCK:<available>:<product name>
+-- and the whole transaction rolls back — no order row, no order
+-- items, no stock change. Stock can never go below zero: the
+-- guarded updates re-check the quantity while the row lock is held,
+-- and the products_stock_nonnegative constraint below is a second
+-- net for any other write path.
+create or replace function public.place_order(
+  p_order_number text,
+  p_customer_id uuid,
+  p_customer_name text,
+  p_email text,
+  p_phone text,
+  p_street text,
+  p_city text,
+  p_postal_code text,
+  p_instructions text,
+  p_coupon_code text,
+  p_discount integer,
+  p_delivery_fee integer,
+  p_items jsonb
+)
+returns jsonb
+language plpgsql
+security definer
+set search_path = public
+as $$
+declare
+  v_item jsonb;
+  v_product public.products%rowtype;
+  v_qty integer;
+  v_subtotal integer := 0;
+  v_order public.orders%rowtype;
+  v_lines jsonb := '[]'::jsonb;
+begin
+  if p_items is null or jsonb_typeof(p_items) <> 'array' or jsonb_array_length(p_items) = 0 then
+    raise exception 'EMPTY_ORDER';
+  end if;
+  if coalesce(p_discount, 0) < 0 or coalesce(p_delivery_fee, 0) < 0 then
+    raise exception 'INVALID_TOTALS';
+  end if;
+
+  -- Lock every ordered product first, in slug order so concurrent
+  -- orders lock in the same sequence and cannot deadlock. Nothing
+  -- is written in this loop: a raise anywhere aborts everything.
+  for v_item in
+    select value from jsonb_array_elements(p_items) order by value ->> 'slug'
+  loop
+    v_qty := coalesce((v_item ->> 'quantity')::integer, 0);
+    if v_qty <= 0 then
+      raise exception 'INVALID_QUANTITY:%', coalesce(v_item ->> 'slug', '');
+    end if;
+    select * into v_product
+      from public.products
+     where slug = v_item ->> 'slug' and is_published
+     for update;
+    if not found then
+      raise exception 'ITEM_UNAVAILABLE:%', coalesce(v_item ->> 'slug', '');
+    end if;
+    if v_product.stock < v_qty then
+      raise exception 'INSUFFICIENT_STOCK:%:%', v_product.stock, v_product.name;
+    end if;
+    v_subtotal := v_subtotal + coalesce(v_product.sale_price, v_product.price) * v_qty;
+    v_lines := v_lines || jsonb_build_object(
+      'product_id', v_product.id,
+      'slug', v_product.slug,
+      'product_name', v_product.name,
+      'image_key', coalesce(v_item ->> 'image_key', ''),
+      'unit_price', coalesce(v_product.sale_price, v_product.price),
+      'quantity', v_qty
+    );
+  end loop;
+
+  if coalesce(p_discount, 0) > v_subtotal then
+    raise exception 'INVALID_TOTALS';
+  end if;
+
+  -- Decrement every line while its row lock is held.
+  for v_item in select value from jsonb_array_elements(v_lines)
+  loop
+    update public.products
+       set stock = stock - (v_item ->> 'quantity')::integer
+     where id = (v_item ->> 'product_id')::uuid
+       and stock >= (v_item ->> 'quantity')::integer;
+    if not found then
+      raise exception 'INSUFFICIENT_STOCK:0:%', v_item ->> 'product_name';
+    end if;
+  end loop;
+
+  insert into public.orders (
+    order_number, customer_id, customer_name, email, phone, street,
+    city, postal_code, instructions, subtotal, discount, coupon_code,
+    delivery_fee, total, payment_method, payment_status, status
+  ) values (
+    p_order_number, p_customer_id, p_customer_name, p_email, p_phone,
+    p_street, p_city, coalesce(p_postal_code, ''),
+    coalesce(p_instructions, ''), v_subtotal, coalesce(p_discount, 0),
+    nullif(coalesce(p_coupon_code, ''), ''), coalesce(p_delivery_fee, 0),
+    v_subtotal - coalesce(p_discount, 0) + coalesce(p_delivery_fee, 0),
+    'cod', 'pay_on_delivery', 'placed'
+  )
+  returning * into v_order;
+
+  insert into public.order_items (order_id, product_id, product_name, image_key, unit_price, quantity)
+  select v_order.id,
+         (l ->> 'product_id')::uuid,
+         l ->> 'product_name',
+         coalesce(l ->> 'image_key', ''),
+         (l ->> 'unit_price')::integer,
+         (l ->> 'quantity')::integer
+    from jsonb_array_elements(v_lines) as l;
+
+  return jsonb_build_object('order', to_jsonb(v_order), 'items', v_lines);
+end;
+$$;
+
+revoke all on function public.place_order(text, uuid, text, text, text, text, text, text, text, text, integer, integer, jsonb) from public;
+grant execute on function public.place_order(text, uuid, text, text, text, text, text, text, text, text, integer, integer, jsonb) to anon, authenticated;
+
+-- Stock can never go below zero, whatever writes to the table.
+do $$
+begin
+  alter table public.products add constraint products_stock_nonnegative check (stock >= 0);
+exception when duplicate_object then null;
+end;
+$$;
+
 -- Refresh the PostgREST schema cache so the API sees the new tables.
 notify pgrst, 'reload schema';
-
-
--- ------------------------------------------------- contact messages
--- Added for the standalone build: the Contact page and the Admin Inbox
--- store messages here. Public visitors may insert; only admins may read.
-create table if not exists public.contact_messages (
-  id uuid primary key default gen_random_uuid(),
-  name text not null,
-  email text not null,
-  subject text not null default '',
-  message text not null,
-  created_at timestamptz not null default now()
-);
-alter table public.contact_messages enable row level security;
-drop policy if exists "contact_messages_insert_public" on public.contact_messages;
-create policy "contact_messages_insert_public" on public.contact_messages
-  for insert to anon, authenticated with check (true);
-drop policy if exists "contact_messages_read_admin" on public.contact_messages;
-create policy "contact_messages_read_admin" on public.contact_messages
-  for select to authenticated using (public.is_admin());
-drop policy if exists "contact_messages_delete_admin" on public.contact_messages;
-create policy "contact_messages_delete_admin" on public.contact_messages
-  for delete to authenticated using (public.is_admin());
