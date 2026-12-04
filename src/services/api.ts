@@ -846,6 +846,24 @@ export const api = {
 
   // ---------------------------------------------------------- checkout & orders
 
+  async listActiveCoupons(_args: Record<string, never>): Promise<ApiResponses["listActiveCoupons"]> {
+    void _args;
+    const { data } = await supabase
+      .from("coupons")
+      .select("*")
+      .eq("is_active", true)
+      .order("created_at", { ascending: true });
+    return {
+      coupons: ((data ?? []) as CouponRow[]).map((c) => ({
+        code: c.code,
+        description: c.description,
+        discountType: (c.discount_type === "fixed" ? "fixed" : "percent") as "percent" | "fixed",
+        discountValue: c.discount_value,
+        minSubtotal: c.min_subtotal,
+      })),
+    };
+  },
+
   async validateCoupon(args: { code: string; subtotal: number }): Promise<ApiResponses["validateCoupon"]> {
     const { discount, coupon } = await couponDiscount(args.code, args.subtotal);
     const settings = await loadSettings();
@@ -882,9 +900,16 @@ export const api = {
       );
     }
     const me = await currentProfile();
+    // Merge duplicate lines for the same product before any stock
+    // check, so two lines of 3 can never slip past a stock of 5.
+    const mergedQty = new Map<number, number>();
+    for (const i of args.items) {
+      mergedQty.set(i.productId, (mergedQty.get(i.productId) ?? 0) + i.quantity);
+    }
+    const mergedItems = [...mergedQty.entries()].map(([productId, quantity]) => ({ productId, quantity }));
     const lines: Array<{ row: ProductRow; quantity: number; unitPrice: number }> = [];
     let subtotal = 0;
-    for (const item of args.items) {
+    for (const item of mergedItems) {
       const row = catalog.products.find((p) => p.id === uuid(item.productId) && p.is_published);
       if (!row) throw new Error("One of the items in your bag is no longer available.");
       if (row.stock < item.quantity) {
@@ -947,14 +972,13 @@ export const api = {
     if (itemsInsert.error) {
       throw new Error(`Order saved, but its items could not be recorded: ${itemsInsert.error.message}`);
     }
-    // Best-effort stock decrement — catalogue writes are admin-only
-    // under RLS, so this may be a no-op for customers; the order itself
-    // is already saved truthfully above.
+    // Decrement stock through the narrow SECURITY DEFINER function
+    // shipped in supabase/setup.sql: catalogue writes are admin-only
+    // under RLS, so a direct update would be refused for customers.
+    // The function only reduces stock and refuses when not enough
+    // remains, so stock can never go negative.
     for (const l of lines) {
-      await supabase
-        .from("products")
-        .update({ stock: l.row.stock - l.quantity })
-        .eq("id", l.row.id);
+      await supabase.rpc("decrement_stock", { p_slug: l.row.slug, p_qty: l.quantity });
     }
     invalidateCatalog();
     const shaped = shapeOrder(orderRow, itemRows as OrderItemRow[]);
@@ -1843,7 +1867,13 @@ export const api = {
     settings: Record<string, string>;
   }): Promise<{ ok: true }> {
     await requireAdminProfile();
-    const allowed = ["store_name", "announcement", "delivery_fee", "free_delivery_above", "contact_email", "contact_phone"];
+    const allowed = [
+      "store_name", "announcement", "delivery_fee", "free_delivery_above",
+      "contact_email", "contact_phone",
+      // Homepage hero CMS (Admin -> Homepage)
+      "hero_image_key", "hero_visible", "hero_eyebrow", "hero_title_top",
+      "hero_title_accent", "hero_subtitle", "hero_caption_kicker", "hero_caption",
+    ];
     const rows = Object.entries(args.settings)
       .filter(([k]) => allowed.includes(k))
       .map(([key, value]) => ({ key, value }));
@@ -1883,6 +1913,15 @@ export interface ApiResponses {
   deleteAddress: { ok: true };
   getWishlist: { products: Product[]; productIds: number[] };
   toggleWishlist: { inWishlist: boolean };
+  listActiveCoupons: {
+    coupons: Array<{
+      code: string;
+      description: string;
+      discountType: "percent" | "fixed";
+      discountValue: number;
+      minSubtotal: number;
+    }>;
+  };
   validateCoupon: { code: string; description: string; discount: number; deliveryFee: number };
   placeOrder: { order: Order };
   listMyOrders: { orders: Order[] };
