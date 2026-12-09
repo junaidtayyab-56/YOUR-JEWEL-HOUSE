@@ -45,6 +45,7 @@ export type Route =
   | { name: "checkout" }
   | { name: "confirmation"; orderNumber: string }
   | { name: "account" }
+  | { name: "track" }
   | { name: "supabase" }
   | { name: "deploy" }
   | { name: "admin-login" }
