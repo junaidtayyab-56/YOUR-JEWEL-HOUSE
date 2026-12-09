@@ -55,6 +55,8 @@ export function DeployPage() {
           <li>In Supabase → Authentication → URL Configuration, add the Vercel URL to Site URL / Redirect URLs so password-reset emails return to the live site.</li>
           <li>If the Supabase tables do not exist yet, run <code>supabase/setup.sql</code> once in the SQL Editor.</li>
           <li>Stock is enforced inside Supabase at order placement by the <code>place_order</code> function in <code>supabase/setup.sql</code> — it checks stock, deducts it and saves the order in one transaction, and refuses any order above stock. Re-run that file once whenever it changes; it only creates what is missing.</li>
+          <li>Order tracking (Admin → Orders dispatch delivery time + customer message, shown in the customer&apos;s My Orders) needs the tracking columns on the <code>orders</code> table — re-run <code>supabase/setup.sql</code> once in the SQL Editor to add them.</li>
+          <li>Email notifications (new order / new contact message → admin Gmail via Resend): re-run the updated <code>supabase/setup.sql</code> once (adds the triggers + notification log), deploy the <code>notify-admin</code> Edge Function from <code>supabase/functions/notify-admin/</code> with &ldquo;Verify JWT&rdquo; turned off, and add the <code>RESEND_API_KEY</code> secret (Sending access) in Supabase → Edge Functions → Secrets. The sender is <code>onboarding@resend.dev</code>, so the admin Gmail must be the same email as the Resend account. Then use Admin → Settings → Email notifications → Send test email to confirm.</li>
         </ul>
         <p className="mt-4 flex items-start gap-2 text-sm font-light text-[#5c554b]">
           <CheckCircle2 size={17} className="mt-0.5 shrink-0 text-[#4c6b4f]" />

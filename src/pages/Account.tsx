@@ -15,7 +15,7 @@ User,
 import { api } from "../api";
 import { FIELDS } from "../fields";
 import { img } from "../images";
-import { Eyebrow } from "../components";
+import { Eyebrow, OrderTracking, orderStatusLabel } from "../components";
 import {
 formatRs,
 useStore,
@@ -151,6 +151,12 @@ export function LoginPage({ next }: { next?: Route }) {
           Create an account
         </button>
       </div>
+      <p className="mt-8 text-center text-xs font-light text-[#81796e]">
+        Store owner?{" "}
+        <button type="button" onClick={() => navigate({ name: "admin-login" })} className="text-[#a98850] underline underline-offset-4">
+          Admin sign in
+        </button>
+      </p>
     </AuthShell>
   );
 }
@@ -321,18 +327,7 @@ export function ResetPage({ token }: { token: string }) {
 type Tab = "profile" | "orders" | "addresses" | "password";
 
 function statusLabel(order: Order): string {
-  switch (order.status) {
-    case "placed":
-      return "Placed — being prepared";
-    case "shipped":
-      return "Shipped";
-    case "delivered":
-      return "Delivered";
-    case "cancelled":
-      return "Cancelled";
-    default:
-      return order.status;
-  }
+  return orderStatusLabel(order.status);
 }
 
 export function AccountPage() {
@@ -468,7 +463,7 @@ export function AccountPage() {
       </div>
 
       <div className="mt-8 grid gap-8 lg:grid-cols-[210px_1fr]">
-        <nav aria-label="Account" className="flex gap-2 overflow-x-auto lg:flex-col lg:overflow-visible">
+        <nav aria-label="Account" className="flex flex-wrap gap-2 lg:flex-col lg:flex-nowrap">
           {tabs.map((t) => (
             <button
               key={t.key}
@@ -553,6 +548,7 @@ export function AccountPage() {
                           {statusLabel(order)}
                         </span>
                       </div>
+                      <OrderTracking order={order} />
                       <ul className="mt-3 divide-y divide-[#f1ede5]">
                         {order.items.map((item) => (
                           <li key={`${item.productId}-${item.productName}`} className="flex items-center gap-3 py-2.5">

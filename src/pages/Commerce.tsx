@@ -19,7 +19,7 @@ Truck,
 import { api } from "../api";
 import { FIELDS } from "../fields";
 import { img } from "../images";
-import { Eyebrow, ProductCard } from "../components";
+import { Eyebrow, OrderTracking, ProductCard, orderStatusLabel } from "../components";
 import { useCartProducts } from "./Shop";
 import {
 effectivePrice,
@@ -38,13 +38,14 @@ function QtyControl({
   max: number;
 }) {
   const { setQty } = useStore();
+  const atMax = qty >= max;
   return (
     <div className="flex items-center border border-[#e8e2d8] bg-white">
       <button
         type="button"
         aria-label="Decrease quantity"
         onClick={() => setQty(productId, qty - 1)}
-        className="flex h-9 w-9 items-center justify-center"
+        className="flex h-11 w-10 items-center justify-center"
       >
         <Minus size={13} />
       </button>
@@ -54,8 +55,11 @@ function QtyControl({
       <button
         type="button"
         aria-label="Increase quantity"
+        disabled={atMax}
+        aria-disabled={atMax}
+        title={atMax ? `Only ${max} in stock` : undefined}
         onClick={() => setQty(productId, Math.min(max, qty + 1))}
-        className="flex h-9 w-9 items-center justify-center"
+        className="flex h-11 w-10 items-center justify-center disabled:cursor-not-allowed disabled:opacity-35"
       >
         <Plus size={13} />
       </button>
@@ -134,6 +138,10 @@ export function AvailableCoupons({
                 {c.minSubtotal > 0
                   ? ` · on orders over ${formatRs(c.minSubtotal)}`
                   : ""}
+                {c.firstOrderOnly ? " · first order only" : ""}
+                {c.expiresAt
+                  ? ` · ends ${new Date(c.expiresAt).toLocaleDateString("en-PK", { day: "numeric", month: "short", year: "numeric" })}`
+                  : ""}
               </p>
             </div>
             <button
@@ -153,7 +161,10 @@ export function AvailableCoupons({
 // -------------------------------------------------------------------- cart
 
 export function CartPage() {
-  const { navigate, removeFromCart, setPendingCoupon } = useStore();
+  const { navigate, removeFromCart, setPendingCoupon, token, customer } = useStore();
+  const [couponInput, setCouponInput] = useState("");
+  const [cartCoupon, setCartCoupon] = useState<{ code: string; discount: number; deliveryFee: number; subtotal: number } | null>(null);
+  const [couponMsg, setCouponMsg] = useState<string | null>(null);
   const { lines, subtotal, isPending } = useCartProducts();
   const storefront = useQuery({
     queryKey: ["storefront"],
@@ -161,8 +172,35 @@ export function CartPage() {
   });
   const fee = Number(storefront.data?.settings["delivery_fee"] ?? 250);
   const freeAbove = Number(storefront.data?.settings["free_delivery_above"] ?? 5000);
-  const delivery = subtotal >= freeAbove || subtotal === 0 ? 0 : fee;
+  const baseDelivery = subtotal >= freeAbove || subtotal === 0 ? 0 : fee;
+  const delivery = cartCoupon ? cartCoupon.deliveryFee : baseDelivery;
+  const cartDiscount = cartCoupon?.discount ?? 0;
   const remaining = freeAbove - subtotal;
+  const cartCouponMutation = useMutation({
+    mutationFn: (code: string) =>
+      api.validateCoupon({ code: code.trim(), subtotal, token, email: customer?.email }),
+    onSuccess: (res) => {
+      setCartCoupon({ code: res.code, discount: res.discount, deliveryFee: res.deliveryFee, subtotal });
+      setPendingCoupon(res.code);
+      setCouponMsg(`${res.code} applied — ${res.description}. It stays applied at checkout.`);
+    },
+    onError: (err) => {
+      setCartCoupon(null);
+      setCouponMsg(err instanceof Error ? err.message : "That coupon code is not valid.");
+    },
+  });
+  // A discount is priced for one subtotal; if the bag changes, clear
+  // it rather than showing a stale total (checkout re-applies the
+  // pending code against the final subtotal).
+  useEffect(() => {
+    if (cartCoupon && cartCoupon.subtotal !== subtotal) {
+      setCartCoupon(null);
+      setCouponMsg("Your bag changed — the coupon will be re-checked at checkout.");
+    }
+  }, [cartCoupon, subtotal]);
+  // Stock can change while a piece sits in the bag: any line asking for
+  // more than the store now holds blocks checkout until it is fixed.
+  const stockIssues = lines.filter(({ line, product }) => line.qty > product.stock);
 
   if (!isPending && lines.length === 0) {
     return (
@@ -227,11 +265,21 @@ export function CartPage() {
                     >
                       {product.name}
                     </button>
-                    {product.stock < line.qty && (
-                      <p role="alert" className="mt-1 text-xs text-[#9c3d2e]">
-                        Only {product.stock} left in stock — please reduce the quantity.
+                    {product.stock <= 0 ? (
+                      <p role="alert" className="mt-1 text-xs font-medium text-[#9c3d2e]">
+                        Out of Stock — this piece sold out while it was in your
+                        bag. Please remove it to continue.
                       </p>
-                    )}
+                    ) : product.stock < line.qty ? (
+                      <p role="alert" className="mt-1 text-xs text-[#9c3d2e]">
+                        Stock changed — only {product.stock} left in stock now.
+                        Please reduce the quantity.
+                      </p>
+                    ) : product.stock <= 5 ? (
+                      <p className="mt-1 text-xs text-[#81796e]">
+                        Only {product.stock} left in stock.
+                      </p>
+                    ) : null}
                   </div>
                   <p className="shrink-0 text-[15px] font-medium">
                     {formatRs(effectivePrice(product) * line.qty)}
@@ -243,7 +291,7 @@ export function CartPage() {
                     type="button"
                     aria-label={`Remove ${product.name} from bag`}
                     onClick={() => removeFromCart(line.productId)}
-                    className="flex h-9 w-9 items-center justify-center text-[#81796e] transition hover:text-[#9c3d2e]"
+                    className="flex h-11 w-11 items-center justify-center text-[#81796e] transition hover:text-[#9c3d2e]"
                   >
                     <Trash2 size={17} />
                   </button>
@@ -261,13 +309,48 @@ export function CartPage() {
               navigate({ name: "checkout" });
             }}
           />
-          <div className="border border-[#e8e2d8] bg-white p-6">
+          <div className="border border-[#e8e2d8] bg-white p-4 sm:p-6">
           <h2 className="font-display text-2xl font-medium">Order Summary</h2>
+          <div className="mt-5">
+            <label htmlFor="cart-coupon" className="mb-1.5 block text-xs font-medium uppercase tracking-[0.14em] text-[#81796e]">
+              Coupon code (optional)
+            </label>
+            <div className="flex gap-2">
+              <input
+                id="cart-coupon"
+                {...FIELDS.validateCoupon.code}
+                required={false}
+                value={couponInput}
+                onChange={(e) => setCouponInput(e.target.value)}
+                placeholder="Enter code"
+                className="h-11 min-w-0 flex-1 border border-[#e8e2d8] bg-[#faf8f4] px-3 text-sm uppercase outline-none focus:border-[#c5a46d]"
+              />
+              <button
+                type="button"
+                disabled={cartCouponMutation.isPending || !couponInput.trim()}
+                onClick={() => cartCouponMutation.mutate(couponInput.trim())}
+                className="h-11 shrink-0 border border-[#29251f] px-4 text-[11px] font-semibold uppercase tracking-[0.16em] transition hover:bg-[#29251f] hover:text-[#faf8f4] disabled:opacity-50"
+              >
+                Apply
+              </button>
+            </div>
+            {couponMsg && (
+              <p className={`mt-2 text-xs ${cartCoupon ? "text-[#4c6b4f]" : "text-[#9c3d2e]"}`} role="status">
+                {couponMsg}
+              </p>
+            )}
+          </div>
           <dl className="mt-5 space-y-3 text-sm">
             <div className="flex justify-between">
               <dt className="font-light text-[#81796e]">Subtotal</dt>
               <dd className="font-medium">{formatRs(subtotal)}</dd>
             </div>
+            {cartDiscount > 0 && (
+              <div className="flex justify-between text-[#4c6b4f]">
+                <dt className="font-light">Coupon discount ({cartCoupon?.code})</dt>
+                <dd className="font-medium">− {formatRs(cartDiscount)}</dd>
+              </div>
+            )}
             <div className="flex justify-between">
               <dt className="font-light text-[#81796e]">Delivery</dt>
               <dd className="font-medium">
@@ -276,17 +359,25 @@ export function CartPage() {
             </div>
             <div className="flex justify-between border-t border-[#e8e2d8] pt-3 text-base">
               <dt className="font-medium">Total</dt>
-              <dd className="font-semibold">{formatRs(subtotal + delivery)}</dd>
+              <dd className="font-semibold">{formatRs(subtotal - cartDiscount + delivery)}</dd>
             </div>
           </dl>
           <p className="mt-2 text-xs font-light text-[#81796e]">
-            Coupons are applied at checkout. Prices are confirmed from our live
-            catalogue when your order is placed.
+            A coupon is optional — you can check out without one. Prices are
+            confirmed from our live catalogue when your order is placed.
           </p>
+          {stockIssues.length > 0 && (
+            <p role="alert" className="mt-5 border border-[#e5c4bb] bg-[#faf1ee] px-4 py-3 text-[13px] text-[#9c3d2e]">
+              Stock has changed for {stockIssues.length}{" "}
+              {stockIssues.length === 1 ? "piece" : "pieces"} in your bag.
+              Please adjust the quantities marked above before checking out.
+            </p>
+          )}
           <button
             type="button"
+            disabled={stockIssues.length > 0}
             onClick={() => navigate({ name: "checkout" })}
-            className="mt-5 inline-flex w-full items-center justify-center gap-2 bg-[#29251f] py-4 text-[11px] font-semibold uppercase tracking-[0.2em] text-[#faf8f4] transition hover:bg-[#c5a46d]"
+            className="mt-5 inline-flex w-full items-center justify-center gap-2 bg-[#29251f] py-4 text-[11px] font-semibold uppercase tracking-[0.2em] text-[#faf8f4] transition hover:bg-[#c5a46d] disabled:cursor-not-allowed disabled:bg-[#d8d0c0]"
           >
             Proceed to Checkout <ArrowRight size={15} />
           </button>
@@ -352,17 +443,17 @@ export function WishlistPage() {
           and we will save it to your account.
         </p>
       )}
-      <div className="mt-8 grid grid-cols-2 gap-x-4 gap-y-10 lg:grid-cols-4">
+      <div className="mt-8 grid grid-cols-2 gap-x-4 gap-y-10 md:grid-cols-4">
         {products.map((p) => (
           <div key={p.id}>
             <ProductCard product={p} />
             <button
               type="button"
               disabled={p.stock <= 0}
-              onClick={() => addToCart(p.id)}
+              onClick={() => addToCart(p.id, 1, p.stock)}
               className="mt-2 w-full border border-[#29251f] py-2.5 text-[10px] font-semibold uppercase tracking-[0.18em] transition hover:bg-[#29251f] hover:text-[#faf8f4] disabled:cursor-not-allowed disabled:border-[#d8d0c0] disabled:text-[#81796e] disabled:hover:bg-transparent"
             >
-              {p.stock <= 0 ? "Sold out" : "Move to bag"}
+              {p.stock <= 0 ? "Out of Stock" : "Move to bag"}
             </button>
           </div>
         ))}
@@ -400,7 +491,7 @@ export function CheckoutPage() {
   const [postalCode, setPostalCode] = useState("");
   const [instructions, setInstructions] = useState("");
   const [couponInput, setCouponInput] = useState("");
-  const [applied, setApplied] = useState<{ code: string; discount: number; deliveryFee: number } | null>(null);
+  const [applied, setApplied] = useState<{ code: string; discount: number; deliveryFee: number; subtotal: number } | null>(null);
   const [couponMsg, setCouponMsg] = useState<string | null>(null);
   const [payment, setPayment] = useState<"cod" | "online">("cod");
   const [formError, setFormError] = useState<string | null>(null);
@@ -425,6 +516,10 @@ export function CheckoutPage() {
 
   const fee = Number(storefront.data?.settings["delivery_fee"] ?? 250);
   const freeAbove = Number(storefront.data?.settings["free_delivery_above"] ?? 5000);
+  // Stock is re-checked here against the live catalogue (the summary
+  // below reads fresh product data), and the server re-validates once
+  // more — including against Supabase — when the order is placed.
+  const stockIssues = lines.filter(({ line, product }) => line.qty > product.stock);
   const baseDelivery = subtotal >= freeAbove || subtotal === 0 ? 0 : fee;
   const discount = applied?.discount ?? 0;
   const delivery = applied ? applied.deliveryFee : baseDelivery;
@@ -432,9 +527,9 @@ export function CheckoutPage() {
 
   const couponMutation = useMutation({
     mutationFn: (code: string) =>
-      api.validateCoupon({ code: code.trim(), subtotal }),
+      api.validateCoupon({ code: code.trim(), subtotal, token, email: email.trim() || customer?.email }),
     onSuccess: (res) => {
-      setApplied({ code: res.code, discount: res.discount, deliveryFee: res.deliveryFee });
+      setApplied({ code: res.code, discount: res.discount, deliveryFee: res.deliveryFee, subtotal });
       setCouponMsg(`${res.code} applied — ${res.description}.`);
     },
     onError: (err) => {
@@ -442,6 +537,13 @@ export function CheckoutPage() {
       setCouponMsg(err instanceof Error ? err.message : "That coupon code is not valid.");
     },
   });
+
+  useEffect(() => {
+    if (applied && applied.subtotal !== subtotal) {
+      setApplied(null);
+      setCouponMsg("Your order changed — please apply the coupon again so the discount is re-checked.");
+    }
+  }, [applied, subtotal]);
 
   const orderMutation = useMutation({
     mutationFn: () =>
@@ -486,6 +588,15 @@ export function CheckoutPage() {
     e.preventDefault();
     if (lines.length === 0) {
       setFormError("Your bag is empty.");
+      return;
+    }
+    if (stockIssues.length > 0) {
+      const first = stockIssues[0]!;
+      setFormError(
+        first.product.stock <= 0
+          ? `${first.product.name} is now Out of Stock. Please remove it from your order to continue.`
+          : `Stock changed: only ${first.product.stock} × ${first.product.name} left in stock. Please reduce the quantity in your order summary.`,
+      );
       return;
     }
     if (fullName.trim().length < 2) return setFormError("Please enter your full name.");
@@ -566,8 +677,8 @@ export function CheckoutPage() {
                   </span>
                 </span>
               </label>
-              <label className={`flex cursor-pointer gap-4 border p-5 transition ${payment === "online" ? "border-[#c5a46d] bg-white" : "border-[#e8e2d8] bg-white/60"}`}>
-                <input type="radio" name="payment" value="online" checked={payment === "online"} onChange={() => setPayment("online")} className="mt-1 h-5 w-5 accent-[#c5a46d]" />
+              <label aria-disabled="true" className="flex cursor-not-allowed gap-4 border border-[#e8e2d8] bg-white/60 p-5 opacity-70">
+                <input type="radio" name="payment" value="online" checked={false} disabled aria-label="Online Payment — coming soon, not available yet" className="mt-1 h-5 w-5 accent-[#c5a46d]" />
                 <span>
                   <span className="flex items-center gap-2 font-medium">
                     <CreditCard size={18} className="text-[#a98850]" /> Online Payment
@@ -590,27 +701,59 @@ export function CheckoutPage() {
           )}
         </div>
 
-        <aside className="h-fit border border-[#e8e2d8] bg-white p-6 lg:sticky lg:top-40">
+        <aside className="h-fit border border-[#e8e2d8] bg-white p-4 sm:p-6 lg:sticky lg:top-40">
           <h2 className="font-display text-2xl font-medium">Your Order</h2>
           <ul className="mt-5 space-y-4">
             {lines.map(({ line, product }) => (
-              <li key={line.productId} className="flex items-center gap-3">
-                <span className="relative shrink-0">
-                  <img src={img(product.images[0])} alt="" className="h-16 w-13 object-cover" style={{ width: 52 }} />
-                  <span className="absolute -right-2 -top-2 flex h-5 min-w-5 items-center justify-center rounded-full bg-[#29251f] px-1 text-[10px] font-semibold text-white">
-                    {line.qty}
+              <li key={line.productId} className="space-y-2">
+                <div className="flex items-center gap-3">
+                  <span className="relative shrink-0">
+                    <img src={img(product.images[0])} alt="" className="h-16 w-13 object-cover" style={{ width: 52 }} />
+                    <span className="absolute -right-2 -top-2 flex h-5 min-w-5 items-center justify-center rounded-full bg-[#29251f] px-1 text-[10px] font-semibold text-white">
+                      {line.qty}
+                    </span>
                   </span>
-                </span>
-                <span className="min-w-0 flex-1">
-                  <span className="block truncate text-sm font-medium">{product.name}</span>
-                  <span className="block text-xs text-[#81796e]">{product.categoryName}</span>
-                </span>
-                <span className="text-sm font-medium">
-                  {formatRs(effectivePrice(product) * line.qty)}
-                </span>
+                  <span className="min-w-0 flex-1">
+                    <span className="block truncate text-sm font-medium">{product.name}</span>
+                    <span className="block text-xs text-[#81796e]">{product.categoryName}</span>
+                  </span>
+                  <span className="text-sm font-medium">
+                    {formatRs(effectivePrice(product) * line.qty)}
+                  </span>
+                </div>
+                <div className="flex items-center justify-between gap-3 pl-[64px]">
+                  <QtyControl
+                    productId={line.productId}
+                    qty={line.qty}
+                    max={Math.max(product.stock, 1)}
+                  />
+                  {product.stock <= 0 ? (
+                    <span role="alert" className="text-right text-xs font-medium text-[#9c3d2e]">
+                      Out of Stock — please remove this piece
+                    </span>
+                  ) : line.qty > product.stock ? (
+                    <span role="alert" className="text-right text-xs text-[#9c3d2e]">
+                      Only {product.stock} left — reduce the quantity
+                    </span>
+                  ) : product.stock <= 5 ? (
+                    <span className="text-right text-xs text-[#81796e]">
+                      Only {product.stock} left in stock
+                    </span>
+                  ) : (
+                    <span className="text-right text-xs text-[#4c6b4f]">In stock</span>
+                  )}
+                </div>
               </li>
             ))}
           </ul>
+          {stockIssues.length > 0 && (
+            <p role="alert" className="mt-5 border border-[#e5c4bb] bg-[#faf1ee] px-4 py-3 text-[13px] text-[#9c3d2e]">
+              Stock has changed since you added{" "}
+              {stockIssues.length === 1 ? "a piece" : "some pieces"} to your
+              bag. Adjust the quantities above — checkout unlocks as soon as
+              every piece fits the stock available.
+            </p>
+          )}
 
           <div className="mt-6 border-t border-[#e8e2d8] pt-5">
             <AvailableCoupons
@@ -620,14 +763,16 @@ export function CheckoutPage() {
                 couponMutation.mutate(code);
               }}
             />
-            <label htmlFor="coupon" className={`${labelCls} mt-5`}>Coupon code</label>
+            {/* Coupon is optional: required={false} below overrides the validateCoupon field attrs so an empty coupon box never blocks Place Order. */}
+            <label htmlFor="coupon" className={`${labelCls} mt-5`}>Coupon code (optional)</label>
             <div className="flex gap-2">
               <input
                 id="coupon"
                 {...FIELDS.validateCoupon.code}
+                required={false}
                 value={couponInput}
                 onChange={(e) => setCouponInput(e.target.value)}
-                placeholder="WELCOME10"
+                placeholder="Enter code"
                 className="h-11 min-w-0 flex-1 border border-[#e8e2d8] bg-[#faf8f4] px-3 text-sm uppercase outline-none focus:border-[#c5a46d]"
               />
               <button
@@ -669,15 +814,17 @@ export function CheckoutPage() {
 
           <button
             type="submit"
-            disabled={orderMutation.isPending}
-            className="mt-6 inline-flex w-full items-center justify-center gap-2 bg-[#29251f] py-4 text-[11px] font-semibold uppercase tracking-[0.2em] text-[#faf8f4] transition hover:bg-[#c5a46d] disabled:opacity-60"
+            disabled={orderMutation.isPending || stockIssues.length > 0}
+            className="mt-6 inline-flex w-full items-center justify-center gap-2 bg-[#29251f] py-4 text-[11px] font-semibold uppercase tracking-[0.2em] text-[#faf8f4] transition hover:bg-[#c5a46d] disabled:cursor-not-allowed disabled:opacity-60"
           >
             <Lock size={14} />
             {orderMutation.isPending
               ? "Placing your order…"
-              : payment === "online"
-                ? "Place order"
-                : `Place order — ${formatRs(total)}`}
+              : stockIssues.length > 0
+                ? "Stock changed — adjust quantities"
+                : payment === "online"
+                  ? "Place order"
+                  : `Place order — ${formatRs(total)}`}
           </button>
           <p className="mt-3 text-center text-xs font-light text-[#81796e]">
             Your order is saved the moment you place it; a confirmation appears
@@ -765,12 +912,19 @@ export function ConfirmationPage({ orderNumber }: { orderNumber: string }) {
               <h2 className="text-[11px] font-semibold uppercase tracking-[0.22em] text-[#a98850]">Payment</h2>
               <p className="mt-3 font-medium">Cash on Delivery</p>
               <p className="font-light text-[#5c554b]">
-                Status: {order.status === "placed" ? "Order placed — being prepared" : order.status}
+                Status: {orderStatusLabel(order.status)}
                 <br />
-                Estimated delivery: 2–4 working days.
+                {order.etaMinDays != null && order.etaMaxDays != null
+                  ? `Estimated delivery: ${order.etaMinDays}–${order.etaMaxDays} days after dispatch.`
+                  : "Track your order below — the estimated delivery time appears here once your order is dispatched."}
               </p>
             </section>
           </div>
+
+          <section className="mt-6 border border-[#e8e2d8] bg-white p-6">
+            <h2 className="text-[11px] font-semibold uppercase tracking-[0.22em] text-[#a98850]">Track your order</h2>
+            <OrderTracking order={order} />
+          </section>
 
           <section className="mt-6 border border-[#e8e2d8] bg-white p-6">
             <h2 className="text-[11px] font-semibold uppercase tracking-[0.22em] text-[#a98850]">Order summary</h2>
@@ -805,6 +959,92 @@ export function ConfirmationPage({ orderNumber }: { orderNumber: string }) {
             </button>
           </div>
         </>
+      )}
+    </main>
+  );
+}
+
+// ------------------------------------------------------- guest tracking
+
+export function TrackOrderPage() {
+  const { navigate } = useStore();
+  const [orderNumber, setOrderNumber] = useState("");
+  const [contact, setContact] = useState("");
+  const [order, setOrder] = useState<Order | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const track = useMutation({
+    mutationFn: () =>
+      api.trackOrder({ orderNumber: orderNumber.trim(), contact: contact.trim() }),
+    onSuccess: (res) => {
+      if (res.order) {
+        setOrder(res.order);
+        setError(null);
+      } else {
+        setOrder(null);
+        setError(
+          "We could not find an order with that number and email/phone. Please check both and try again.",
+        );
+      }
+    },
+    onError: (err) =>
+      setError(err instanceof Error ? err.message : "Tracking is unavailable just now. Please try again."),
+  });
+  return (
+    <main className="mx-auto max-w-2xl px-4 py-12 sm:px-6">
+      <Eyebrow>Order tracking</Eyebrow>
+      <h1 className="font-display mt-2 text-4xl font-medium">Track My Order</h1>
+      <p className="mt-3 font-light text-[#81796e]">
+        No account needed — enter your order number and the email or phone
+        number you used at checkout.
+      </p>
+      <form
+        className="mt-8 space-y-4 border border-[#e8e2d8] bg-white p-6"
+        onSubmit={(e: FormEvent) => {
+          e.preventDefault();
+          if (orderNumber.trim().length < 4) return setError("Please enter your order number (for example YJH-XXXXXX).");
+          if (contact.trim().length < 3) return setError("Please enter the email or phone number used at checkout.");
+          setError(null);
+          track.mutate();
+        }}
+      >
+        <div>
+          <label htmlFor="track-number" className={labelCls}>Order number</label>
+          <input id="track-number" {...FIELDS.trackOrder.orderNumber} value={orderNumber} onChange={(e) => setOrderNumber(e.target.value.toUpperCase())} placeholder="YJH-XXXXXX" className={inputCls} autoComplete="off" />
+        </div>
+        <div>
+          <label htmlFor="track-contact" className={labelCls}>Email or phone used at checkout</label>
+          <input id="track-contact" {...FIELDS.trackOrder.contact} value={contact} onChange={(e) => setContact(e.target.value)} placeholder="you@example.com or 03xx xxxxxxx" className={inputCls} autoComplete="email" />
+        </div>
+        {error && <p role="alert" className="text-sm text-[#9c3d2e]">{error}</p>}
+        <button type="submit" disabled={track.isPending} className="w-full bg-[#29251f] py-4 text-[11px] font-semibold uppercase tracking-[0.2em] text-[#faf8f4] transition hover:bg-[#c5a46d] disabled:opacity-60">
+          {track.isPending ? "Finding your order…" : "Track order"}
+        </button>
+      </form>
+      {order && (
+        <section className="mt-6 border border-[#e8e2d8] bg-white p-6">
+          <div className="flex flex-wrap items-baseline justify-between gap-2">
+            <h2 className="font-display text-2xl font-medium">Order {order.orderNumber}</h2>
+            <p className="text-sm text-[#81796e]">
+              {orderStatusLabel(order.status)} · {formatRs(order.total)}
+            </p>
+          </div>
+          <OrderTracking order={order} />
+          <ul className="mt-5 divide-y divide-[#f1ede5]">
+            {order.items.map((item) => (
+              <li key={`${item.productId}-${item.productName}`} className="flex items-center gap-3 py-3">
+                <img src={img(item.imageKey)} alt="" className="h-14 object-cover" style={{ width: 44 }} />
+                <span className="flex-1 text-sm">
+                  <span className="block font-medium">{item.productName}</span>
+                  <span className="text-[#81796e]">Qty {item.quantity} × {formatRs(item.unitPrice)}</span>
+                </span>
+                <span className="text-sm font-medium">{formatRs(item.unitPrice * item.quantity)}</span>
+              </li>
+            ))}
+          </ul>
+          <button type="button" onClick={() => navigate({ name: "shop" })} className="mt-6 bg-[#29251f] px-8 py-3.5 text-[11px] font-semibold uppercase tracking-[0.2em] text-[#faf8f4]">
+            Continue shopping
+          </button>
+        </section>
       )}
     </main>
   );

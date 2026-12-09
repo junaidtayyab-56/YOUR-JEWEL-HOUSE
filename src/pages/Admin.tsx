@@ -28,6 +28,7 @@ AlertTriangle,
 ArrowLeft,
 BarChart3,
 CheckCircle2,
+Clapperboard,
 Eye,
 EyeOff,
 FolderTree,
@@ -63,6 +64,7 @@ OrdersSection,
 ProductsSection,
 ReviewsSection,
 SettingsSection,
+StoriesSection,
 } from "./AdminSections";
 
 type Admin = ApiResponse<typeof api, "adminGetSession">["admin"];
@@ -290,6 +292,7 @@ export function AdminLoginPage() {
 const NAV_ITEMS: Array<{ section: AdminSection; label: string; icon: typeof LayoutDashboard }> = [
   { section: "overview", label: "Overview", icon: LayoutDashboard },
   { section: "homepage", label: "Homepage", icon: ImageIcon },
+  { section: "stories", label: "Stories", icon: Clapperboard },
   { section: "products", label: "Products", icon: Gem },
   { section: "categories", label: "Categories", icon: FolderTree },
   { section: "orders", label: "Orders", icon: ShoppingBag },
@@ -448,6 +451,7 @@ export function AdminShell({ section }: { section: AdminSection }) {
         <main className="mx-auto max-w-6xl px-4 py-7 sm:px-6">
           {section === "overview" && <OverviewSection token={token} />}
           {section === "homepage" && <HomepageSection token={token} />}
+          {section === "stories" && <StoriesSection token={token} />}
           {section === "products" && <ProductsSection token={token} />}
           {section === "categories" && <CategoriesSection token={token} />}
           {section === "orders" && <OrdersSection token={token} />}
@@ -533,7 +537,7 @@ function OverviewSection({ token }: { token: string }) {
 
   return (
     <div className="space-y-6">
-      <div className="grid grid-cols-2 gap-4 xl:grid-cols-4">
+      <div className="grid grid-cols-2 gap-4 md:grid-cols-4 lg:grid-cols-2 xl:grid-cols-4">
         <StatCard label="Total Revenue" value={formatRs(d.totalRevenue)} sub={`Avg. order ${formatRs(d.averageOrderValue)}`} icon={TrendingUp} />
         <StatCard label="Total Orders" value={String(d.totalOrders)} sub={`${d.cancelledOrders} cancelled`} icon={ShoppingBag} />
         <StatCard label="Total Products" value={String(d.totalProducts)} sub={`${d.outOfStockCount} out of stock`} icon={Gem} />
@@ -655,7 +659,7 @@ function OverviewSection({ token }: { token: string }) {
             {d.categoryPerformance.map((c) => (
               <li key={c.slug} className="flex justify-between gap-2 border-b border-[#f1ede5] pb-1.5">
                 <span className="font-light text-[#5c554b]">{c.name}</span>
-                <span className="font-medium">{c.products} pcs</span>
+                <span className="font-medium">{c.products}{" "}{c.products === 1 ? "piece" : "pieces"}</span>
               </li>
             ))}
           </ul>
@@ -709,7 +713,7 @@ function OverviewSection({ token }: { token: string }) {
                 <li key={p.productId} className="flex items-center gap-3">
                   <img src={img(p.imageKey)} alt="" className="h-10 w-8 object-cover" />
                   <span className="min-w-0 flex-1 truncate text-sm">{p.name}</span>
-                  <span className="text-xs font-light text-[#81796e]">{p.unitsSold} sold</span>
+                  <span className="text-xs font-light text-[#81796e]">{p.unitsSold}{" "}sold</span>
                   <span className="text-sm font-medium">{formatRs(p.revenue)}</span>
                 </li>
               ))}

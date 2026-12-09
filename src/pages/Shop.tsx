@@ -284,7 +284,7 @@ export function ShopPage({
           </p>
 
           {products.isPending ? (
-            <div className="mt-5 grid grid-cols-2 gap-x-4 gap-y-10 xl:grid-cols-3">
+            <div className="mt-5 grid grid-cols-2 gap-x-4 gap-y-10 md:grid-cols-3 lg:grid-cols-2 xl:grid-cols-3">
               {Array.from({ length: 6 }).map((_, i) => (
                 <SkeletonCard key={i} />
               ))}
@@ -323,7 +323,7 @@ export function ShopPage({
             </div>
           ) : (
             <>
-              <div className="mt-5 grid grid-cols-2 gap-x-4 gap-y-10 xl:grid-cols-3">
+              <div className="mt-5 grid grid-cols-2 gap-x-4 gap-y-10 md:grid-cols-3 lg:grid-cols-2 xl:grid-cols-3">
                 {list.slice(0, visible).map((p) => (
                   <ProductCard key={p.id} product={p} />
                 ))}
@@ -399,6 +399,15 @@ export function ProductPage({ slug }: { slug: string }) {
     setQtyLocal(1);
   }, [slug]);
 
+  // If stock drops while this page is open, pull the selected quantity
+  // back inside what is actually available.
+  const liveStock = detail.data?.product.stock;
+  useEffect(() => {
+    if (liveStock !== undefined) {
+      setQtyLocal((q) => Math.max(1, Math.min(q, Math.max(liveStock, 1))));
+    }
+  }, [liveStock]);
+
   const reviewMutation = useMutation({
     mutationFn: () =>
       api.addReview({
@@ -457,7 +466,11 @@ export function ProductPage({ slug }: { slug: string }) {
   const soldOut = product.stock <= 0;
   const lowStock = !soldOut && product.stock <= 5;
   const inWishlist = wishlistIds.includes(product.id);
-  const specs = Object.entries(product.specifications);
+  // Material/Colour are shown from their own fields below; drop them
+  // from the specifications list so they are not repeated.
+  const specs = Object.entries(product.specifications).filter(
+    ([k]) => !["material", "colour", "color"].includes(k.trim().toLowerCase()),
+  );
 
   return (
     <main className="mx-auto max-w-7xl px-4 py-8 sm:px-6">
@@ -477,7 +490,7 @@ export function ProductPage({ slug }: { slug: string }) {
             <img
               src={img(product.images[imageIdx])}
               alt={product.name}
-              className="aspect-[4/5] w-full object-cover"
+              className="aspect-square w-full object-contain sm:aspect-[4/5]"
             />
           </div>
           {product.images.length > 1 && (
@@ -493,7 +506,7 @@ export function ProductPage({ slug }: { slug: string }) {
                     imageIdx === i ? "ring-[#c5a46d]" : "ring-transparent"
                   }`}
                 >
-                  <img src={img(key)} alt="" className="h-20 w-16 object-cover" />
+                  <img src={img(key)} alt="" className="h-20 w-16 bg-[#f1ede5] object-contain" />
                 </button>
               ))}
             </div>
@@ -528,7 +541,7 @@ export function ProductPage({ slug }: { slug: string }) {
           <p className="mt-5 flex items-center gap-2 text-sm">
             {soldOut ? (
               <span className="inline-flex items-center gap-2 text-[#9c3d2e]">
-                <span className="h-2 w-2 rounded-full bg-[#9c3d2e]" /> Sold out
+                <span className="h-2 w-2 rounded-full bg-[#9c3d2e]" /> Out of Stock
               </span>
             ) : (
               <span className="inline-flex items-center gap-2 text-[#4c6b4f]">
@@ -543,8 +556,9 @@ export function ProductPage({ slug }: { slug: string }) {
               <button
                 type="button"
                 aria-label="Decrease quantity"
+                disabled={soldOut || qty <= 1}
                 onClick={() => setQtyLocal((q) => Math.max(1, q - 1))}
-                className="flex h-full w-11 items-center justify-center"
+                className="flex h-full w-11 items-center justify-center disabled:cursor-not-allowed disabled:opacity-35"
               >
                 <Minus size={15} />
               </button>
@@ -554,8 +568,9 @@ export function ProductPage({ slug }: { slug: string }) {
               <button
                 type="button"
                 aria-label="Increase quantity"
+                disabled={soldOut || qty >= product.stock}
                 onClick={() => setQtyLocal((q) => Math.min(product.stock || 1, q + 1))}
-                className="flex h-full w-11 items-center justify-center"
+                className="flex h-full w-11 items-center justify-center disabled:cursor-not-allowed disabled:opacity-35"
               >
                 <Plus size={15} />
               </button>
@@ -564,10 +579,10 @@ export function ProductPage({ slug }: { slug: string }) {
             <button
               type="button"
               disabled={soldOut}
-              onClick={() => addToCart(product.id, qty)}
-              className="inline-flex flex-1 items-center justify-center gap-2 bg-[#29251f] px-6 py-3.5 text-[11px] font-semibold uppercase tracking-[0.2em] text-[#faf8f4] transition hover:bg-[#c5a46d] disabled:cursor-not-allowed disabled:bg-[#d8d0c0]"
+              onClick={() => addToCart(product.id, qty, product.stock)}
+              className="inline-flex min-w-0 flex-1 items-center justify-center gap-2 bg-[#29251f] px-3 py-3.5 text-[11px] font-semibold uppercase tracking-[0.14em] text-[#faf8f4] transition hover:bg-[#c5a46d] disabled:cursor-not-allowed disabled:bg-[#d8d0c0] sm:px-6 sm:tracking-[0.2em]"
             >
-              <ShoppingBag size={16} /> Add to Bag
+              <ShoppingBag size={16} /> {soldOut ? "Out of Stock" : "Add to Bag"}
             </button>
             <button
               type="button"
@@ -583,13 +598,19 @@ export function ProductPage({ slug }: { slug: string }) {
             type="button"
             disabled={soldOut}
             onClick={() => {
-              addToCart(product.id, qty);
+              addToCart(product.id, qty, product.stock);
               navigate({ name: "checkout" });
             }}
-            className="mt-3 inline-flex w-full items-center justify-center gap-2 bg-[#c5a46d] px-6 py-3.5 text-[11px] font-semibold uppercase tracking-[0.2em] text-white transition hover:bg-[#a98850] disabled:cursor-not-allowed disabled:bg-[#d8d0c0]"
+            className="mt-3 inline-flex w-full items-center justify-center gap-2 bg-[#c5a46d] px-3 py-3.5 text-[11px] font-semibold uppercase tracking-[0.14em] text-white transition hover:bg-[#a98850] disabled:cursor-not-allowed disabled:bg-[#d8d0c0] sm:px-6 sm:tracking-[0.2em]"
           >
-            <Zap size={15} /> Buy Now — Cash on Delivery
+            <Zap size={15} /> {soldOut ? "Out of Stock" : "Buy Now — Cash on Delivery"}
           </button>
+          {!soldOut && qty >= product.stock && (
+            <p role="status" className="mt-2 text-xs text-[#9c3d2e]">
+              You have selected all {product.stock} in stock — the + button
+              unlocks again if stock is added.
+            </p>
+          )}
 
           <div className="mt-7 grid grid-cols-2 gap-4 border-y border-[#e8e2d8] py-5 text-sm">
             <p className="flex items-center gap-2 text-[#5c554b]">
@@ -752,7 +773,7 @@ export function ProductPage({ slug }: { slug: string }) {
       {related.length > 0 && (
         <section className="mt-16">
           <h2 className="font-display mb-8 text-3xl font-medium">You May Also Love</h2>
-          <div className="grid grid-cols-2 gap-x-4 gap-y-10 lg:grid-cols-4">
+          <div className="grid grid-cols-2 gap-x-4 gap-y-10 md:grid-cols-4">
             {related.map((p) => (
               <ProductCard key={p.id} product={p} />
             ))}

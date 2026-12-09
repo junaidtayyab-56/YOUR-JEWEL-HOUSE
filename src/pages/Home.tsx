@@ -1,6 +1,7 @@
 // Homepage: editorial hero, shop-by-category, new arrivals, best sellers,
 // featured collection banner, brand story, testimonials, gallery, newsletter.
 
+import { useEffect, useState } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { ArrowRight, RefreshCcw, ShieldCheck, Truck } from "lucide-react";
 import { api } from "../api";
@@ -14,6 +15,7 @@ SkeletonCard,
 Stars,
 } from "../components";
 import { useStore } from "../context/store";
+import { StoriesSection } from "../Stories";
 
 const TESTIMONIALS = [
   {
@@ -53,18 +55,80 @@ export function HomePage() {
   const storefront = useQuery({
     queryKey: ["storefront"],
     queryFn: () => api.getStorefront({}),
+    // The hero picture must always be the one the admin set, so the
+    // homepage re-checks settings on every mount instead of trusting
+    // a cached copy from earlier in the session.
+    staleTime: 0,
   });
+  // No hero flash, ever: the hero picture is rendered only after the
+  // settings fetch for this mount has settled. Until then a neutral
+  // placeholder holds the space — the default/old picture is never
+  // put in the page, not even for one paint. (If fresh settings are
+  // already in hand on the first render, there is nothing to wait for.)
+  const [heroSettled, setHeroSettled] = useState(
+    () => Boolean(storefront.data) && !storefront.isFetching,
+  );
+  useEffect(() => {
+    if (storefront.data && !storefront.isFetching) setHeroSettled(true);
+  }, [storefront.data, storefront.isFetching]);
   const data = storefront.data;
-  const featuredSet = data?.featured[0];
+  const coupons = useQuery({
+    queryKey: ["active-coupons"],
+    queryFn: () => api.listActiveCoupons({}),
+  });
+  const offer = coupons.data?.coupons[0];
+  const featuredSet = data?.featured.find((p) => p.stock > 0) ?? data?.featured[0];
 
   // Hero content is managed in Admin → Homepage (CMS): the picture can be
   // replaced or hidden, and every line of text edited, without code.
   const settings = data?.settings ?? {};
-  const heroVisible = settings["hero_visible"] !== "false";
+  // The hero picture may only appear once the admin's actual choice is
+  // known: settings settled for this mount AND the hero keys present.
+  // If settings fail to load, the placeholder stays — the default
+  // picture is never substituted in.
+  const heroReady =
+    heroSettled &&
+    Boolean(data) &&
+    ("hero_image_key" in settings || "hero_image_source" in settings);
+  const heroVisible = heroReady && settings["hero_visible"] !== "false";
+  // Reserve the picture's space while settings load so the layout does
+  // not jump when the chosen picture appears.
+  const heroSlot = !heroReady || heroVisible;
   const heroKey =
     settings["hero_image_key"] && IMAGES[settings["hero_image_key"]]
       ? settings["hero_image_key"]
       : "hero";
+  // The admin chooses the hero picture either from the built-in picture
+  // library or by uploading their own photo (Admin → Homepage). An
+  // uploaded photo wins when selected; if its URL is missing for any
+  // reason the library picture shows instead of a broken image.
+  const heroUploadedUrl =
+    settings["hero_image_source"] === "upload"
+      ? settings["hero_image_url"] || ""
+      : "";
+  const heroSrc = heroUploadedUrl || IMAGES[heroKey];
+  // Preload the chosen picture off-screen and only render it once it
+  // has fully loaded, so the first hero pixels a visitor sees are the
+  // admin's picture itself — never alt text or a half-painted image.
+  const [heroLoadedSrc, setHeroLoadedSrc] = useState("");
+  const [heroFailedSrc, setHeroFailedSrc] = useState("");
+  useEffect(() => {
+    if (!heroVisible || !heroSrc) return;
+    let cancelled = false;
+    const probe = new Image();
+    probe.onload = () => {
+      if (!cancelled) setHeroLoadedSrc(heroSrc);
+    };
+    probe.onerror = () => {
+      if (!cancelled) setHeroFailedSrc(heroSrc);
+    };
+    probe.src = heroSrc;
+    if (probe.complete && probe.naturalWidth > 0) setHeroLoadedSrc(heroSrc);
+    return () => {
+      cancelled = true;
+    };
+  }, [heroVisible, heroSrc]);
+  const heroImageReady = heroVisible && heroLoadedSrc === heroSrc;
   const heroEyebrow = settings["hero_eyebrow"] || "The New Collection";
   const heroTitleTop = settings["hero_title_top"] || "Elegance in";
   const heroTitleAccent = settings["hero_title_accent"] || "Detail.";
@@ -76,13 +140,16 @@ export function HomePage() {
 
   return (
     <main>
+      {/* ------------------------------------------------------- stories */}
+      <StoriesSection />
+
       {/* ---------------------------------------------------------- hero */}
       <section
         className={`mx-auto grid max-w-7xl items-center gap-8 px-4 pb-16 pt-8 sm:px-6 lg:gap-14 lg:pt-14 ${
-          heroVisible ? "lg:grid-cols-2" : ""
+          heroSlot ? "lg:grid-cols-2" : ""
         }`}
       >
-        <div className={`order-2 lg:order-1 ${heroVisible ? "" : "mx-auto max-w-2xl text-center"}`}>
+        <div className={`order-1 ${heroSlot ? "" : "mx-auto max-w-2xl text-center"}`}>
           <Eyebrow>{heroEyebrow}</Eyebrow>
           <h1 className="font-display mt-4 text-5xl font-medium leading-[1.05] text-[#29251f] sm:text-6xl lg:text-7xl">
             {heroTitleTop}
@@ -91,12 +158,12 @@ export function HomePage() {
           </h1>
           <p
             className={`mt-5 text-base font-light leading-relaxed text-[#81796e] sm:text-lg ${
-              heroVisible ? "max-w-md" : "mx-auto max-w-xl"
+              heroSlot ? "max-w-md" : "mx-auto max-w-xl"
             }`}
           >
             {heroSubtitle}
           </p>
-          <div className={`mt-8 flex flex-wrap gap-3 ${heroVisible ? "" : "justify-center"}`}>
+          <div className={`mt-8 flex flex-wrap gap-3 ${heroSlot ? "" : "justify-center"}`}>
             <button
               type="button"
               onClick={() => navigate({ name: "shop" })}
@@ -112,7 +179,7 @@ export function HomePage() {
               Bridal Sets
             </button>
           </div>
-          <dl className={`mt-10 flex gap-8 border-t border-[#e8e2d8] pt-6 text-left ${heroVisible ? "" : "justify-center text-center"}`}>
+          <dl className={`mt-10 grid grid-cols-3 gap-4 border-t border-[#e8e2d8] pt-6 text-left sm:gap-8 ${heroSlot ? "" : "text-center"}`}>
             <div>
               <dt className="sr-only">Delivery</dt>
               <dd className="font-display text-xl font-medium">2–4 days</dd>
@@ -130,12 +197,24 @@ export function HomePage() {
             </div>
           </dl>
         </div>
-        {heroVisible && (
-          <div className="relative order-1 lg:order-2">
+        {(!heroReady || (heroVisible && !heroImageReady)) && (
+          <div
+            aria-hidden
+            className={`order-2 aspect-[4/3] w-full bg-[#f1ede5] sm:aspect-[5/5] ${
+              heroFailedSrc === heroSrc && heroVisible ? "" : "animate-pulse"
+            }`}
+          />
+        )}
+        {heroImageReady && (
+          <div className="relative order-2">
             <img
-              src={IMAGES[heroKey]}
-              alt="Model wearing layered gold jewellery — chain necklace, stacked rings and ear cuff"
-              className="aspect-[4/5] w-full object-cover sm:aspect-[5/5]"
+              src={heroSrc}
+              alt={
+                !heroUploadedUrl && heroKey === "hero"
+                  ? "Model wearing layered gold jewellery — chain necklace, stacked rings and ear cuff"
+                  : heroCaption
+              }
+              className="aspect-[4/3] w-full object-cover sm:aspect-[5/5]"
             />
             <div className="absolute bottom-4 left-4 bg-[#faf8f4]/95 px-4 py-3 backdrop-blur">
               <p className="text-[10px] uppercase tracking-[0.22em] text-[#a98850]">{heroCaptionKicker}</p>
@@ -146,7 +225,7 @@ export function HomePage() {
       </section>
 
       {/* ---------------------------------------------------- trust strip */}
-      <section className="border-y border-[#e8e2d8] bg-[#f1ede5]">
+      <section className="border-y border-[#e8e2d8] bg-[#f1ede5]/80">
         <div className="mx-auto grid max-w-7xl gap-6 px-4 py-7 sm:grid-cols-3 sm:px-6">
           {[
             { icon: Truck, title: "Nationwide Delivery", text: "Rs. 250 flat — free on orders over Rs. 5,000." },
@@ -204,7 +283,7 @@ export function HomePage() {
                 </span>
                 <span className="font-display mt-3 block text-xl font-medium">{c.name}</span>
                 <span className="block text-xs uppercase tracking-[0.16em] text-[#81796e]">
-                  {c.productCount} pieces
+                  {c.productCount} {c.productCount === 1 ? "piece" : "pieces"}
                 </span>
               </button>
             ))}
@@ -216,13 +295,13 @@ export function HomePage() {
       <section className="mx-auto max-w-7xl px-4 pb-16 sm:px-6">
         <SectionHeading eyebrow="Just arrived" title="New Arrivals" />
         {storefront.isPending ? (
-          <div className="grid grid-cols-2 gap-x-4 gap-y-10 lg:grid-cols-4">
+          <div className="grid grid-cols-2 gap-x-4 gap-y-10 md:grid-cols-4">
             {Array.from({ length: 4 }).map((_, i) => (
               <SkeletonCard key={i} />
             ))}
           </div>
         ) : (
-          <div className="grid grid-cols-2 gap-x-4 gap-y-10 lg:grid-cols-4">
+          <div className="grid grid-cols-2 gap-x-4 gap-y-10 md:grid-cols-4">
             {(data?.newArrivals ?? []).slice(0, 4).map((p) => (
               <ProductCard key={p.id} product={p} />
             ))}
@@ -249,7 +328,7 @@ export function HomePage() {
               </h2>
               <p className="mt-4 max-w-md font-light leading-relaxed text-[#cbbfa9]">
                 Matched sets made for mehndis, baraats and every celebration
-                after — beginning with our {featuredSet.name.toLowerCase()},
+                after — beginning with our{" "}{featuredSet.name},
                 finished by hand in champagne gold.
               </p>
               <button
@@ -282,13 +361,13 @@ export function HomePage() {
           }
         />
         {storefront.isPending ? (
-          <div className="grid grid-cols-2 gap-x-4 gap-y-10 lg:grid-cols-4">
+          <div className="grid grid-cols-2 gap-x-4 gap-y-10 md:grid-cols-4">
             {Array.from({ length: 4 }).map((_, i) => (
               <SkeletonCard key={i} />
             ))}
           </div>
         ) : (
-          <div className="grid grid-cols-2 gap-x-4 gap-y-10 lg:grid-cols-4">
+          <div className="grid grid-cols-2 gap-x-4 gap-y-10 md:grid-cols-4">
             {(data?.bestSellers ?? []).slice(0, 4).map((p) => (
               <ProductCard key={p.id} product={p} />
             ))}
@@ -297,7 +376,7 @@ export function HomePage() {
       </section>
 
       {/* ----------------------------------------------------- brand story */}
-      <section className="border-y border-[#e8e2d8] bg-[#f1ede5]">
+      <section className="border-y border-[#e8e2d8] bg-[#f1ede5]/80">
         <div className="mx-auto grid max-w-7xl items-center gap-10 px-4 py-16 sm:px-6 lg:grid-cols-2">
           <img
             src={IMAGES["editorial-hands"]}
@@ -340,7 +419,7 @@ export function HomePage() {
         <SectionHeading eyebrow="From our customers" title="Worn & Loved" />
         <div className="grid gap-px border border-[#e8e2d8] bg-[#e8e2d8] md:grid-cols-3">
           {TESTIMONIALS.map((t) => (
-            <figure key={t.name} className="bg-white p-8">
+            <figure key={t.name} className="bg-white/90 p-8">
               <Stars value={t.rating} size={15} />
               <blockquote className="font-display mt-4 text-[21px] font-medium leading-snug text-[#29251f]">
                 “{t.quote}”
@@ -390,7 +469,7 @@ export function HomePage() {
       </section>
 
       {/* ------------------------------------------------------ newsletter */}
-      <section className="border-t border-[#e8e2d8] bg-white">
+      <section className="border-t border-[#e8e2d8] bg-white/75">
         <div className="mx-auto max-w-2xl px-4 py-16 text-center sm:px-6">
           <Eyebrow>The Inner Circle</Eyebrow>
           <h2 className="font-display mt-3 text-4xl font-medium">
@@ -398,8 +477,16 @@ export function HomePage() {
           </h2>
           <p className="mx-auto mt-3 max-w-md font-light text-[#81796e]">
             Join the list for new collections and subscriber-only previews.
-            Use code <strong className="font-medium text-[#29251f]">WELCOME10</strong>{" "}
-            for 10% off your first order over Rs. 2,000.
+            {offer ? (
+              <>
+                {" "}Use code{" "}
+                <strong className="font-medium text-[#29251f]">{offer.code}</strong>{" "}
+                for{" "}
+                {offer.description
+                  ? offer.description.charAt(0).toLowerCase() + offer.description.slice(1)
+                  : "a subscriber offer"}.
+              </>
+            ) : null}
           </p>
           <div className="mt-7 flex justify-center">
             <NewsletterForm />

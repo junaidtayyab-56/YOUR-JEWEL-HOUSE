@@ -78,7 +78,7 @@ const FAQS: Array<{ q: string; a: string }> = [
   },
   {
     q: "Can I use a coupon code?",
-    a: "Yes. Enter your code at checkout and the discount is applied before you place the order. New customers can use WELCOME10 for 10% off a first order over Rs. 2,000.",
+    a: "Yes. Enter your code in your bag or at checkout and the discount is applied before you place the order. Current offers are shown on the bag and checkout pages.",
   },
   {
     q: "What if my piece arrives damaged?",
@@ -175,7 +175,12 @@ function ContactPage() {
             <Phone size={18} className="mt-0.5 shrink-0 text-[#a98850]" />
             <span>
               <span className="block font-medium uppercase tracking-[0.12em]">Phone / WhatsApp</span>
-              <span className="font-light">{settings["contact_phone"] ?? ""}</span>
+              <span className="font-light">
+                {settings["contact_phone"] &&
+                settings["contact_phone"] !== "+92 300 123 4567"
+                  ? settings["contact_phone"]
+                  : "Message us through this form"}
+              </span>
             </span>
           </p>
           <p className="flex items-start gap-3">

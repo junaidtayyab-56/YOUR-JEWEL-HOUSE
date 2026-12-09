@@ -21,6 +21,7 @@ export function SupabasePage() {
   const status = useQuery({
     queryKey: ["supabase-status"],
     queryFn: () => api.getSupabaseStatus({}),
+    retry: false,
   });
   const sql = useQuery({
     queryKey: ["supabase-sql"],

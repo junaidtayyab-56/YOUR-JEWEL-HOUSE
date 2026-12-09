@@ -3,20 +3,35 @@
 // Split from Admin.tsx to keep files navigable; every component receives
 // the admin session token and every server action re-checks is_admin.
 
-import { useState, type FormEvent } from "react";
+import { useEffect, useState, type FormEvent } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
 CheckCircle2,
 Database,
+Eye,
+EyeOff,
 Mail,
 Pencil,
+Play,
 Plus,
 Search,
 ShieldCheck,
 Star,
 Trash2,
+Upload,
 X,
 } from "lucide-react";
+// Local file reader for uploads (the standalone build has no
+// Muse SDK): reads a picked file as base64 for the service layer,
+// which uploads it to Supabase storage.
+async function fileToBase64(file: File): Promise<{ dataBase64: string; mimeType: string }> {
+  const buf = new Uint8Array(await file.arrayBuffer());
+  let bin = "";
+  for (let i = 0; i < buf.length; i += 0x8000) {
+    bin += String.fromCharCode(...buf.subarray(i, i + 0x8000));
+  }
+  return { dataBase64: btoa(bin), mimeType: file.type };
+}
 import { api, type ApiResponse } from "../api";
 import { FIELDS } from "../fields";
 import { IMAGES, img } from "../images";
@@ -27,6 +42,20 @@ type AdminProduct = ApiResponse<typeof api, "adminListProducts">["products"][num
 type AdminOrder = ApiResponse<typeof api, "adminListOrders">["orders"][number];
 
 const ORDER_STATUSES = ["placed", "confirmed", "processing", "shipped", "delivered", "cancelled", "returned"] as const;
+const ORDER_STATUS_LABELS: Record<(typeof ORDER_STATUSES)[number], string> = {
+  placed: "Pending",
+  confirmed: "Confirmed",
+  processing: "Preparing",
+  shipped: "On the way (dispatched)",
+  delivered: "Delivered",
+  cancelled: "Cancelled",
+  returned: "Returned",
+};
+const ETA_PRESETS: Array<[number, number]> = [
+  [2, 3],
+  [3, 4],
+  [4, 6],
+];
 const IMAGE_KEYS = Object.keys(IMAGES);
 
 function Panel({ title, children, action }: { title: string; children: React.ReactNode; action?: React.ReactNode }) {
@@ -492,17 +521,88 @@ export function OrdersSection({ token }: { token: string }) {
     queryFn: () => api.adminListOrders({ token, status, search, limit: 100 }),
   });
   const update = useMutation({
-    mutationFn: (args: { orderId: number; status: (typeof ORDER_STATUSES)[number] }) =>
-      api.adminUpdateOrderStatus({ token, orderId: args.orderId, status: args.status, paymentStatus: "" }),
+    mutationFn: (args: {
+      orderId: number;
+      status: (typeof ORDER_STATUSES)[number];
+      etaMinDays: number | null;
+      etaMaxDays: number | null;
+      trackingMessage: string;
+    }) =>
+      api.adminUpdateOrderStatus({
+        token,
+        orderId: args.orderId,
+        status: args.status,
+        paymentStatus: "",
+        etaMinDays: args.etaMinDays,
+        etaMaxDays: args.etaMaxDays,
+        trackingMessage: args.trackingMessage,
+      }),
     onSuccess: (res) => {
       setSelected(res.order as AdminOrder);
+      setSavedNote("Tracking updated — the customer can now see this in My Orders.");
       void queryClient.invalidateQueries({ queryKey: ["admin-orders"] });
       void queryClient.invalidateQueries({ queryKey: ["admin-dashboard"] });
     },
     onError: (err) => alertMsg(err instanceof Error ? err.message : "Could not update the order."),
   });
   const [updateError, setUpdateError] = useState<string | null>(null);
+  const [savedNote, setSavedNote] = useState<string | null>(null);
   const alertMsg = (m: string) => setUpdateError(m);
+
+  // Tracking form for the selected order: status, the estimated delivery
+  // window in days (set at dispatch, changeable any time) and an optional
+  // custom message the customer sees in My Orders.
+  const [formStatus, setFormStatus] = useState<(typeof ORDER_STATUSES)[number]>("placed");
+  const [etaMin, setEtaMin] = useState("");
+  const [etaMax, setEtaMax] = useState("");
+  const [trackingMessage, setTrackingMessage] = useState("");
+  useEffect(() => {
+    if (!selected) return;
+    setFormStatus(
+      ORDER_STATUSES.includes(selected.status as (typeof ORDER_STATUSES)[number])
+        ? (selected.status as (typeof ORDER_STATUSES)[number])
+        : "placed",
+    );
+    setEtaMin(selected.etaMinDays != null ? String(selected.etaMinDays) : "");
+    setEtaMax(selected.etaMaxDays != null ? String(selected.etaMaxDays) : "");
+    setTrackingMessage(selected.trackingMessage ?? "");
+    setSavedNote(null);
+    // Only re-sync when a different order is opened, not on every save.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [selected?.id]);
+
+  const saveTracking = () => {
+    if (!selected) return;
+    setUpdateError(null);
+    setSavedNote(null);
+    const min = etaMin.trim() === "" ? null : Number(etaMin);
+    const max = etaMax.trim() === "" ? null : Number(etaMax);
+    if ((min == null) !== (max == null)) {
+      setUpdateError("Set both ends of the estimated delivery time, for example 4 to 6 days.");
+      return;
+    }
+    if (min != null && max != null) {
+      if (!Number.isInteger(min) || !Number.isInteger(max) || min < 1 || max < 1 || min > 60 || max > 60) {
+        setUpdateError("Estimated delivery days must be whole numbers between 1 and 60.");
+        return;
+      }
+      if (max < min) {
+        setUpdateError("The estimated delivery time must end on or after the day it starts, for example 4 to 6 days.");
+        return;
+      }
+    }
+    if (formStatus === "shipped" && min == null) {
+      setUpdateError("When you dispatch an order, set how many days it will take to reach the customer, for example 4 to 6 days.");
+      return;
+    }
+    update.mutate({
+      orderId: selected.id,
+      status: formStatus,
+      etaMinDays: min,
+      etaMaxDays: max,
+      trackingMessage: trackingMessage.trim(),
+    });
+  };
 
   return (
     <div className="space-y-6">
@@ -515,7 +615,7 @@ export function OrdersSection({ token }: { token: string }) {
         <div className="flex flex-wrap gap-1.5">
           {["", ...ORDER_STATUSES].map((s) => (
             <button key={s || "all"} type="button" onClick={() => setStatus(s)} aria-pressed={status === s} className={`px-3 py-2 text-[11px] font-semibold uppercase tracking-[0.12em] transition ${status === s ? "bg-[#29251f] text-[#faf8f4]" : "border border-[#e8e2d8] bg-white hover:border-[#c5a46d]"}`}>
-              {s || "All"}
+              {s ? ORDER_STATUS_LABELS[s as (typeof ORDER_STATUSES)[number]] : "All"}
             </button>
           ))}
         </div>
@@ -548,7 +648,7 @@ export function OrdersSection({ token }: { token: string }) {
                         <span className="block text-xs font-light text-[#81796e]">{o.city}</span>
                       </td>
                       <td className="py-3 pr-3 font-light text-[#81796e]">{new Date(o.createdAt).toLocaleDateString("en-PK", { day: "numeric", month: "short", year: "numeric" })}</td>
-                      <td className="py-3 pr-3"><span className={`px-2.5 py-1 text-[11px] font-semibold uppercase tracking-[0.1em] ${orderStatusStyle(o.status)}`}>{o.status}</span></td>
+                      <td className="py-3 pr-3"><span className={`px-2.5 py-1 text-[11px] font-semibold uppercase tracking-[0.1em] ${orderStatusStyle(o.status)}`}>{ORDER_STATUS_LABELS[o.status as (typeof ORDER_STATUSES)[number]] ?? o.status}</span></td>
                       <td className="py-3 text-right font-medium">{formatRs(o.total)}</td>
                     </tr>
                   ))}
@@ -585,16 +685,133 @@ export function OrdersSection({ token }: { token: string }) {
                 <div className="flex justify-between"><dt className="text-[#81796e]">Payment</dt><dd className="capitalize">{selected.paymentStatus.replace(/_/g, " ")}</dd></div>
                 <div className="flex justify-between"><dt className="text-[#81796e]">Supabase</dt><dd>{selected.supabaseSaved ? "Saved" : "Store database only"}</dd></div>
               </dl>
-              <div>
-                <label htmlFor="order-status" className={aLabel}>Update status</label>
-                <div className="flex gap-2">
-                  <select id="order-status" value={selected.status} disabled={update.isPending} onChange={(e) => { setUpdateError(null); update.mutate({ orderId: selected.id, status: e.target.value as (typeof ORDER_STATUSES)[number] }); }} className="h-11 flex-1 border border-[#e8e2d8] bg-white px-3 text-sm capitalize outline-none focus:border-[#c5a46d]">
+              <div className="border-t border-[#f1ede5] pt-4">
+                <p className="text-[11px] font-semibold uppercase tracking-[0.18em] text-[#a98850]">
+                  Order tracking
+                </p>
+                <p className="mt-1.5 text-xs font-light leading-relaxed text-[#81796e]">
+                  The customer sees this status in My Orders. When you dispatch the order,
+                  set how many days it will take to reach them — you can change the time
+                  or write them a message at any point.
+                </p>
+                <div className="mt-3">
+                  <label htmlFor="order-status" className={aLabel}>Status</label>
+                  <select
+                    id="order-status"
+                    value={formStatus}
+                    disabled={update.isPending}
+                    onChange={(e) => {
+                      const next = e.target.value as (typeof ORDER_STATUSES)[number];
+                      setFormStatus(next);
+                      setUpdateError(null);
+                      setSavedNote(null);
+                      // Pre-fill the usual 4–6 day window at dispatch; the
+                      // admin can change it to 2–3, 3–4 or any custom time.
+                      if (next === "shipped" && etaMin.trim() === "" && etaMax.trim() === "") {
+                        setEtaMin("4");
+                        setEtaMax("6");
+                      }
+                    }}
+                    className="h-11 w-full border border-[#e8e2d8] bg-white px-3 text-sm outline-none focus:border-[#c5a46d]"
+                  >
                     {ORDER_STATUSES.map((s) => (
-                      <option key={s} value={s}>{s}</option>
+                      <option key={s} value={s}>{ORDER_STATUS_LABELS[s]}</option>
                     ))}
-                    {!ORDER_STATUSES.includes(selected.status as (typeof ORDER_STATUSES)[number]) && <option value={selected.status}>{selected.status}</option>}
                   </select>
                 </div>
+                <div className="mt-3">
+                  <span className={aLabel} id="eta-label">
+                    Estimated delivery time {formStatus === "shipped" ? "(required at dispatch)" : ""}
+                  </span>
+                  <div className="flex flex-wrap gap-1.5" role="group" aria-labelledby="eta-label">
+                    {ETA_PRESETS.map(([min, max]) => (
+                      <button
+                        key={`${min}-${max}`}
+                        type="button"
+                        aria-pressed={etaMin === String(min) && etaMax === String(max)}
+                        onClick={() => {
+                          setEtaMin(String(min));
+                          setEtaMax(String(max));
+                          setUpdateError(null);
+                        }}
+                        className={`px-3 py-2 text-[11px] font-semibold uppercase tracking-[0.12em] transition ${
+                          etaMin === String(min) && etaMax === String(max)
+                            ? "bg-[#29251f] text-[#faf8f4]"
+                            : "border border-[#e8e2d8] bg-white hover:border-[#c5a46d]"
+                        }`}
+                      >
+                        {min}–{max} days
+                      </button>
+                    ))}
+                  </div>
+                  <div className="mt-2 flex items-center gap-2">
+                    <label htmlFor="eta-min" className="sr-only">Estimated delivery from (days)</label>
+                    <input
+                      id="eta-min"
+                      {...FIELDS.adminUpdateOrderStatus.etaMinDays}
+                      type="number"
+                      inputMode="numeric"
+                      value={etaMin}
+                      onChange={(e) => setEtaMin(e.target.value)}
+                      placeholder="4"
+                      className="h-11 w-20 border border-[#e8e2d8] bg-white px-3 text-sm outline-none focus:border-[#c5a46d]"
+                    />
+                    <span className="text-sm font-light text-[#81796e]">to</span>
+                    <label htmlFor="eta-max" className="sr-only">Estimated delivery to (days)</label>
+                    <input
+                      id="eta-max"
+                      {...FIELDS.adminUpdateOrderStatus.etaMaxDays}
+                      type="number"
+                      inputMode="numeric"
+                      value={etaMax}
+                      onChange={(e) => setEtaMax(e.target.value)}
+                      placeholder="6"
+                      className="h-11 w-20 border border-[#e8e2d8] bg-white px-3 text-sm outline-none focus:border-[#c5a46d]"
+                    />
+                    <span className="text-sm font-light text-[#81796e]">days</span>
+                  </div>
+                  {selected.dispatchedAt && (
+                    <p className="mt-2 text-xs font-light text-[#81796e]">
+                      Dispatched{" "}
+                      {new Date(selected.dispatchedAt).toLocaleDateString("en-PK", {
+                        day: "numeric",
+                        month: "short",
+                        year: "numeric",
+                      })}
+                      {selected.etaMinDays != null && selected.etaMaxDays != null
+                        ? ` · customer was told ${selected.etaMinDays}–${selected.etaMaxDays} days`
+                        : ""}
+                    </p>
+                  )}
+                </div>
+                <div className="mt-3">
+                  <label htmlFor="tracking-message" className={aLabel}>
+                    Message for the customer (optional)
+                  </label>
+                  <textarea
+                    id="tracking-message"
+                    {...FIELDS.adminUpdateOrderStatus.trackingMessage}
+                    value={trackingMessage}
+                    onChange={(e) => setTrackingMessage(e.target.value)}
+                    rows={3}
+                    placeholder="e.g. Sorry for the delay — your order is on its way and will reach you soon, InshaAllah."
+                    className="w-full border border-[#e8e2d8] bg-white px-3 py-2.5 text-sm font-light leading-relaxed outline-none placeholder:text-[#a89e8f] focus:border-[#c5a46d]"
+                  />
+                </div>
+                {savedNote && (
+                  <p role="status" className="mt-3 flex items-start gap-2 border border-[#b9cdb4] bg-[#f2f6f0] px-3 py-2.5 text-[13px] font-light text-[#4c6b4f]">
+                    <CheckCircle2 size={15} className="mt-0.5 shrink-0" aria-hidden />
+                    {savedNote}
+                  </p>
+                )}
+                <button
+                  type="button"
+                  onClick={saveTracking}
+                  disabled={update.isPending}
+                  className="mt-4 w-full bg-[#29251f] px-6 py-3 text-[11px] font-semibold uppercase tracking-[0.18em] text-[#faf8f4] transition hover:bg-[#c5a46d] hover:text-[#29251f] disabled:opacity-60"
+                >
+                  {update.isPending ? "Saving…" : "Save tracking update"}
+                </button>
                 <p className="mt-2 text-xs font-light leading-relaxed text-[#81796e]">Marking an order Delivered records Cash on Delivery as paid. Cancelling restocks its items automatically.</p>
               </div>
             </div>
@@ -687,7 +904,7 @@ export function CustomersSection({ token }: { token: string }) {
 
 export function CouponsSection({ token }: { token: string }) {
   const queryClient = useQueryClient();
-  const [form, setForm] = useState({ id: 0, code: "", description: "", discountType: "percent" as "percent" | "fixed", discountValue: "10", minSubtotal: "0", isActive: true });
+  const [form, setForm] = useState({ id: 0, code: "", description: "", discountType: "percent" as "percent" | "fixed", discountValue: "10", minSubtotal: "0", isActive: true, expiresAt: "", firstOrderOnly: false, usageLimit: "" });
   const [error, setError] = useState<string | null>(null);
   const [msg, setMsg] = useState<string | null>(null);
   const coupons = useQuery({ queryKey: ["admin-coupons", token], queryFn: () => api.adminListCoupons({ token }) });
@@ -703,10 +920,13 @@ export function CouponsSection({ token }: { token: string }) {
         discountValue: Number(form.discountValue),
         minSubtotal: Number(form.minSubtotal) || 0,
         isActive: form.isActive,
+        expiresAt: form.expiresAt ? new Date(`${form.expiresAt}T23:59:59`).toISOString() : null,
+        firstOrderOnly: form.firstOrderOnly,
+        usageLimit: form.usageLimit.trim() ? Number(form.usageLimit) : null,
       }),
     onSuccess: () => {
       setMsg("Coupon saved — checkout validates it against live prices.");
-      setForm({ id: 0, code: "", description: "", discountType: "percent", discountValue: "10", minSubtotal: "0", isActive: true });
+      setForm({ id: 0, code: "", description: "", discountType: "percent", discountValue: "10", minSubtotal: "0", isActive: true, expiresAt: "", firstOrderOnly: false, usageLimit: "" });
       invalidate();
     },
     onError: (err) => setError(err instanceof Error ? err.message : "Could not save the coupon."),
@@ -731,9 +951,14 @@ export function CouponsSection({ token }: { token: string }) {
                 <span className="min-w-0 flex-1">
                   <span className="block text-sm font-medium">{c.discountType === "percent" ? `${c.discountValue}% off` : `${formatRs(c.discountValue)} off`}{c.minSubtotal > 0 ? ` · min. ${formatRs(c.minSubtotal)}` : ""}</span>
                   <span className="block truncate text-xs font-light text-[#81796e]">{c.description || "No description"}</span>
+                  <span className="block text-xs font-light text-[#81796e]">
+                    Used {c.usedCount}{c.usageLimit ? ` of ${c.usageLimit}` : ""} time{c.usedCount === 1 ? "" : "s"}
+                    {c.firstOrderOnly ? " · first order only" : ""}
+                    {c.expiresAt ? ` · expires ${new Date(c.expiresAt).toLocaleDateString("en-PK", { day: "numeric", month: "short", year: "numeric" })}` : ""}
+                  </span>
                 </span>
                 <span className={`px-2.5 py-1 text-[10px] font-semibold uppercase tracking-[0.12em] ${c.isActive ? "bg-[#eef4ee] text-[#4c6b4f]" : "bg-[#f1ede5] text-[#81796e]"}`}>{c.isActive ? "Active" : "Off"}</span>
-                <button type="button" aria-label={`Edit coupon ${c.code}`} onClick={() => setForm({ id: c.id, code: c.code, description: c.description, discountType: c.discountType as "percent" | "fixed", discountValue: String(c.discountValue), minSubtotal: String(c.minSubtotal), isActive: c.isActive })} className="flex h-9 w-9 items-center justify-center border border-[#e8e2d8] transition hover:border-[#c5a46d]"><Pencil size={15} /></button>
+                <button type="button" aria-label={`Edit coupon ${c.code}`} onClick={() => setForm({ id: c.id, code: c.code, description: c.description, discountType: c.discountType as "percent" | "fixed", discountValue: String(c.discountValue), minSubtotal: String(c.minSubtotal), isActive: c.isActive, expiresAt: c.expiresAt ? c.expiresAt.slice(0, 10) : "", firstOrderOnly: c.firstOrderOnly, usageLimit: c.usageLimit ? String(c.usageLimit) : "" })} className="flex h-9 w-9 items-center justify-center border border-[#e8e2d8] transition hover:border-[#c5a46d]"><Pencil size={15} /></button>
                 <button type="button" aria-label={`Delete coupon ${c.code}`} disabled={remove.isPending} onClick={() => { setError(null); remove.mutate(c.id); }} className="flex h-9 w-9 items-center justify-center border border-[#e8e2d8] text-[#9c3d2e] transition hover:border-[#9c3d2e] disabled:opacity-50"><Trash2 size={15} /></button>
               </li>
             ))}
@@ -776,6 +1001,19 @@ export function CouponsSection({ token }: { token: string }) {
             <label htmlFor="cp-min" className={aLabel}>Minimum subtotal (Rs.)</label>
             <input id="cp-min" {...FIELDS.adminSaveCoupon.minSubtotal} type="number" value={form.minSubtotal} onChange={(e) => setForm({ ...form, minSubtotal: e.target.value })} className={aInput} />
           </div>
+          <div className="grid grid-cols-2 gap-3">
+            <div>
+              <label htmlFor="cp-expiry" className={aLabel}>Expiry date (optional)</label>
+              <input id="cp-expiry" type="date" value={form.expiresAt} onChange={(e) => setForm({ ...form, expiresAt: e.target.value })} className={aInput} />
+            </div>
+            <div>
+              <label htmlFor="cp-limit" className={aLabel}>Usage limit (optional)</label>
+              <input id="cp-limit" {...FIELDS.adminSaveCoupon.usageLimit} type="number" value={form.usageLimit} onChange={(e) => setForm({ ...form, usageLimit: e.target.value })} placeholder="Unlimited" className={aInput} />
+            </div>
+          </div>
+          <label className="flex cursor-pointer items-center gap-2 text-sm">
+            <input type="checkbox" checked={form.firstOrderOnly} onChange={(e) => setForm({ ...form, firstOrderOnly: e.target.checked })} className="h-4 w-4 accent-[#a98850]" /> First order only
+          </label>
           <label className="inline-flex cursor-pointer items-center gap-2 text-sm">
             <input type="checkbox" checked={form.isActive} onChange={(e) => setForm({ ...form, isActive: e.target.checked })} className="h-4 w-4 accent-[#a98850]" /> Active at checkout
           </label>
@@ -784,7 +1022,7 @@ export function CouponsSection({ token }: { token: string }) {
           <div className="flex gap-3">
             <button type="submit" disabled={save.isPending} className={aBtn}>{save.isPending ? "Saving…" : form.id ? "Save changes" : "Create coupon"}</button>
             {form.id > 0 && (
-              <button type="button" onClick={() => setForm({ id: 0, code: "", description: "", discountType: "percent", discountValue: "10", minSubtotal: "0", isActive: true })} className={aBtnGhost}><X size={14} /> Cancel</button>
+              <button type="button" onClick={() => setForm({ id: 0, code: "", description: "", discountType: "percent", discountValue: "10", minSubtotal: "0", isActive: true, expiresAt: "", firstOrderOnly: false, usageLimit: "" })} className={aBtnGhost}><X size={14} /> Cancel</button>
             )}
           </div>
         </form>
@@ -885,6 +1123,8 @@ export function InboxSection({ token }: { token: string }) {
 
 const HERO_DEFAULTS: Record<string, string> = {
   hero_image_key: "hero",
+  hero_image_source: "library",
+  hero_image_url: "",
   hero_visible: "true",
   hero_eyebrow: "The New Collection",
   hero_title_top: "Elegance in",
@@ -895,6 +1135,40 @@ const HERO_DEFAULTS: Record<string, string> = {
   hero_caption: "The Layered Gold Edit",
 };
 
+// Large phone photos are shrunk to at most 1920px on the long edge and
+// re-encoded as JPEG before upload, so any photo the admin picks fits
+// the upload limit and loads quickly on the homepage. If the browser
+// cannot decode the file here, the original is sent as-is and the
+// server's type/size checks give the final word.
+async function prepareHeroPhoto(file: File): Promise<File> {
+  try {
+    const bitmap = await createImageBitmap(file);
+    const maxEdge = 1920;
+    const scale = Math.min(1, maxEdge / Math.max(bitmap.width, bitmap.height));
+    if (scale === 1 && file.size <= 2_000_000 && file.type !== "image/heic") {
+      bitmap.close();
+      return file;
+    }
+    const canvas = document.createElement("canvas");
+    canvas.width = Math.max(1, Math.round(bitmap.width * scale));
+    canvas.height = Math.max(1, Math.round(bitmap.height * scale));
+    const cx = canvas.getContext("2d");
+    if (!cx) {
+      bitmap.close();
+      return file;
+    }
+    cx.drawImage(bitmap, 0, 0, canvas.width, canvas.height);
+    bitmap.close();
+    const blob = await new Promise<Blob | null>((resolve) =>
+      canvas.toBlob(resolve, "image/jpeg", 0.87),
+    );
+    if (!blob) return file;
+    return new File([blob], "hero-photo.jpg", { type: "image/jpeg" });
+  } catch {
+    return file;
+  }
+}
+
 export function HomepageSection({ token }: { token: string }) {
   const queryClient = useQueryClient();
   const settings = useQuery({
@@ -904,6 +1178,8 @@ export function HomepageSection({ token }: { token: string }) {
   const [form, setForm] = useState<Record<string, string> | null>(null);
   const [msg, setMsg] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [applying, setApplying] = useState(false);
+  const [uploading, setUploading] = useState(false);
   const values: Record<string, string> = {
     ...HERO_DEFAULTS,
     ...(settings.data?.settings ?? {}),
@@ -912,6 +1188,65 @@ export function HomepageSection({ token }: { token: string }) {
   const set = (k: string, v: string) => setForm({ ...values, [k]: v });
   const heroVisible = values["hero_visible"] !== "false";
   const heroKey = values["hero_image_key"] || "hero";
+  // Two ways to choose the hero picture, both applied straight away:
+  // a picture from the built-in library, or the admin's own upload.
+  const heroSource = values["hero_image_source"] === "upload" ? "upload" : "library";
+  const heroUploadedUrl = values["hero_image_url"] || "";
+  const heroSrc =
+    heroSource === "upload" && heroUploadedUrl ? heroUploadedUrl : img(heroKey);
+
+  const invalidateHero = () => {
+    void queryClient.invalidateQueries({ queryKey: ["storefront"] });
+    void queryClient.invalidateQueries({ queryKey: ["admin-settings"] });
+  };
+
+  // Applies a hero-picture choice immediately — whichever picture the
+  // admin selects is the one on the homepage, no extra Save needed.
+  // Only the picture keys are sent, so half-edited hero text in the
+  // form below is never saved by accident.
+  const applyHero = async (partial: Record<string, string>, successMsg: string) => {
+    setError(null);
+    setMsg(null);
+    setForm({ ...values, ...partial });
+    setApplying(true);
+    try {
+      await api.adminUpdateSettings({ token, settings: partial });
+      setMsg(successMsg);
+      invalidateHero();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Could not update the hero picture.");
+      invalidateHero();
+    } finally {
+      setApplying(false);
+    }
+  };
+
+  const onHeroFile = async (file: File) => {
+    setError(null);
+    setMsg(null);
+    if (!file.type.startsWith("image/")) {
+      setError("Please choose a photo (JPG, PNG or WebP) for the homepage hero.");
+      return;
+    }
+    setUploading(true);
+    try {
+      const prepared = await prepareHeroPhoto(file);
+      const { dataBase64, mimeType } = await fileToBase64(prepared);
+      const res = await api.adminUploadHeroImage({ token, dataBase64, mimeType });
+      setForm({
+        ...values,
+        hero_image_source: "upload",
+        hero_image_url: res.url,
+        hero_visible: "true",
+      });
+      setMsg("Your photo is now the homepage hero picture.");
+      invalidateHero();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "That photo could not be uploaded.");
+    } finally {
+      setUploading(false);
+    }
+  };
 
   const save = useMutation({
     mutationFn: () =>
@@ -919,6 +1254,7 @@ export function HomepageSection({ token }: { token: string }) {
         token,
         settings: {
           hero_image_key: values["hero_image_key"] ?? "hero",
+          hero_image_source: heroSource,
           hero_visible: values["hero_visible"] ?? "true",
           hero_eyebrow: values["hero_eyebrow"] ?? "",
           hero_title_top: values["hero_title_top"] ?? "",
@@ -940,36 +1276,145 @@ export function HomepageSection({ token }: { token: string }) {
   return (
     <div className="grid gap-6 xl:grid-cols-[1fr_380px]">
       <div className="space-y-6">
+        {(msg || error) && (
+          <div>
+            <AError message={error} />
+            {msg && (
+              <p role="status" className="flex items-center gap-2 text-sm text-[#4c6b4f]">
+                <CheckCircle2 size={15} /> {msg}
+              </p>
+            )}
+          </div>
+        )}
         <Panel title="Hero picture — landing page">
           {settings.isPending ? (
             <p className="font-light text-[#81796e]">Loading homepage settings…</p>
           ) : (
             <>
-              <label className="flex cursor-pointer items-center gap-3 text-sm">
+              <p className="text-sm">
+                <span className="font-light text-[#81796e]">Now showing: </span>
+                <span className="font-medium">
+                  {!heroVisible
+                    ? "no picture (hidden)"
+                    : heroSource === "upload" && heroUploadedUrl
+                      ? "your uploaded photo"
+                      : `library picture “${heroKey}”`}
+                </span>
+              </p>
+              <p className="mt-1 text-xs font-light text-[#81796e]">
+                Choose either way — upload your own photo, or pick from the
+                picture library. Whichever you select goes on the homepage
+                straight away.
+              </p>
+              <label className="mt-4 flex cursor-pointer items-center gap-3 text-sm">
                 <input
                   type="checkbox"
                   checked={heroVisible}
-                  onChange={(e) => set("hero_visible", e.target.checked ? "true" : "false")}
+                  disabled={applying || uploading}
+                  onChange={(e) =>
+                    void applyHero(
+                      { hero_visible: e.target.checked ? "true" : "false" },
+                      e.target.checked
+                        ? "Hero picture is showing on the homepage again."
+                        : "Hero picture hidden — the heading and buttons stay.",
+                    )
+                  }
                   className="h-5 w-5 accent-[#c5a46d]"
                 />
                 Show the hero picture on the landing page
               </label>
-              <p className="mt-2 text-xs font-light text-[#81796e]">
-                Turn it off to remove the picture completely — the heading and
-                buttons stay. Turn it back on any time.
-              </p>
-              <div className="mt-5">
-                <span className={aLabel}>Choose the hero picture</span>
+
+              <div className="mt-6">
+                <span className={aLabel}>Option 1 — Upload your own photo</span>
+                {heroUploadedUrl && (
+                  <div className="mt-2 flex items-center gap-3">
+                    <img
+                      src={heroUploadedUrl}
+                      alt="Your uploaded hero photo"
+                      className={`h-20 w-16 shrink-0 object-cover ring-2 ring-offset-2 ring-offset-white ${
+                        heroSource === "upload" && heroVisible
+                          ? "ring-[#c5a46d]"
+                          : "ring-transparent"
+                      }`}
+                    />
+                    <div className="min-w-0">
+                      <p className="text-sm font-medium">Your uploaded photo</p>
+                      {heroSource === "upload" && heroVisible ? (
+                        <p className="flex items-center gap-1.5 text-xs text-[#4c6b4f]">
+                          <CheckCircle2 size={13} /> On the homepage now
+                        </p>
+                      ) : (
+                        <button
+                          type="button"
+                          disabled={applying || uploading}
+                          onClick={() =>
+                            void applyHero(
+                              { hero_image_source: "upload", hero_visible: "true" },
+                              "Your uploaded photo is now the homepage hero picture.",
+                            )
+                          }
+                          className="mt-1 text-[11px] font-semibold uppercase tracking-[0.14em] text-[#a98850] underline underline-offset-4 hover:text-[#29251f] disabled:opacity-50"
+                        >
+                          Use this photo
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                )}
+                <label
+                  htmlFor="hero-file"
+                  className={`mt-3 flex items-center justify-center gap-2 border border-dashed border-[#c5a46d] bg-[#faf6ee] px-4 py-5 text-[11px] font-semibold uppercase tracking-[0.14em] text-[#a98850] transition hover:bg-[#f5edda] ${
+                    uploading || applying ? "pointer-events-none opacity-50" : "cursor-pointer"
+                  }`}
+                >
+                  <Upload size={15} />
+                  {uploading
+                    ? "Uploading your photo…"
+                    : heroUploadedUrl
+                      ? "Upload a different photo"
+                      : "Upload your own photo"}
+                </label>
+                <input
+                  id="hero-file"
+                  type="file"
+                  accept="image/jpeg,image/png,image/webp,image/gif,image/heic,image/heif"
+                  className="sr-only"
+                  disabled={uploading || applying}
+                  onChange={(e) => {
+                    const f = e.target.files?.[0];
+                    if (f) void onHeroFile(f);
+                    e.target.value = "";
+                  }}
+                />
+                <p className="mt-2 text-xs font-light text-[#81796e]">
+                  JPG, PNG or WebP. Portrait photos look best in the hero
+                  space. Large photos are resized automatically, and the
+                  photo goes on the homepage as soon as it uploads.
+                </p>
+              </div>
+              <div className="mt-6">
+                <span className={aLabel}>Option 2 — Pick from the picture library</span>
                 <div className="mt-2 grid grid-cols-3 gap-2 sm:grid-cols-4">
                   {IMAGE_KEYS.map((key) => {
-                    const selected = heroKey === key;
+                    const selected =
+                      heroSource === "library" && heroVisible && heroKey === key;
                     return (
                       <button
                         key={key}
                         type="button"
                         aria-label={`Use ${key} as the hero picture`}
                         aria-pressed={selected}
-                        onClick={() => set("hero_image_key", key)}
+                        disabled={applying || uploading}
+                        onClick={() =>
+                          void applyHero(
+                            {
+                              hero_image_source: "library",
+                              hero_image_key: key,
+                              hero_visible: "true",
+                            },
+                            `Library picture “${key}” is now the homepage hero picture.`,
+                          )
+                        }
                         className={`relative overflow-hidden ring-2 ring-offset-2 ring-offset-white ${
                           selected ? "ring-[#c5a46d]" : "ring-transparent hover:ring-[#e8e2d8]"
                         }`}
@@ -988,24 +1433,27 @@ export function HomepageSection({ token }: { token: string }) {
                   })}
                 </div>
                 <p className="mt-2 text-xs font-light text-[#81796e]">
-                  Pick any photo from the store's picture library. Portrait
-                  photos (4:5) look best in the hero space.
+                  Tap any picture and it becomes the homepage hero straight
+                  away. Portrait photos (4:5) look best in the hero space.
                 </p>
               </div>
-              <div className="mt-5">
-                <button
-                  type="button"
-                  disabled={save.isPending}
-                  onClick={() => {
-                    setError(null);
-                    setMsg(null);
-                    save.mutate();
-                  }}
-                  className={aBtn}
-                >
-                  {save.isPending ? "Saving…" : "Save picture choice"}
-                </button>
-              </div>
+              {heroVisible && (
+                <div className="mt-5">
+                  <button
+                    type="button"
+                    disabled={applying || uploading}
+                    onClick={() =>
+                      void applyHero(
+                        { hero_visible: "false" },
+                        "Hero picture deleted from the homepage — the heading and buttons stay. You can add a picture back any time.",
+                      )
+                    }
+                    className="inline-flex items-center gap-2 border border-[#9c3d2e] px-5 py-3 text-[11px] font-semibold uppercase tracking-[0.16em] text-[#9c3d2e] transition hover:bg-[#faf1ee] disabled:opacity-50"
+                  >
+                    <Trash2 size={14} /> Delete hero picture
+                  </button>
+                </div>
+              )}
             </>
           )}
         </Panel>
@@ -1044,15 +1492,9 @@ export function HomepageSection({ token }: { token: string }) {
               <label htmlFor="hero-subtitle" className={aLabel}>Paragraph under the heading</label>
               <textarea id="hero-subtitle" rows={3} value={values["hero_subtitle"] ?? ""} onChange={(e) => set("hero_subtitle", e.target.value)} className="w-full border border-[#e8e2d8] bg-white px-3 py-2.5 text-sm outline-none focus:border-[#c5a46d]" />
             </div>
-            <div className="sm:col-span-2"><AError message={error} /></div>
-            {msg && (
-              <p role="status" className="flex items-center gap-2 text-sm text-[#4c6b4f] sm:col-span-2">
-                <CheckCircle2 size={15} /> {msg}
-              </p>
-            )}
             <div className="sm:col-span-2">
               <button type="submit" disabled={save.isPending} className={aBtn}>
-                {save.isPending ? "Saving…" : "Save homepage"}
+                {save.isPending ? "Saving…" : "Save homepage text"}
               </button>
             </div>
           </form>
@@ -1074,7 +1516,7 @@ export function HomepageSection({ token }: { token: string }) {
           </p>
           {heroVisible ? (
             <div className="relative mt-4">
-              <img src={img(heroKey)} alt="" className="aspect-[4/5] w-full object-cover" />
+              <img src={heroSrc} alt="" className="aspect-[4/5] w-full object-cover" />
               <div className="absolute bottom-3 left-3 bg-[#faf8f4]/95 px-3 py-2">
                 <p className="text-[9px] uppercase tracking-[0.22em] text-[#a98850]">{values["hero_caption_kicker"]}</p>
                 <p className="font-display text-base font-medium leading-tight">{values["hero_caption"]}</p>
@@ -1087,8 +1529,9 @@ export function HomepageSection({ token }: { token: string }) {
           )}
         </div>
         <p className="mt-3 text-xs font-light text-[#81796e]">
-          This is exactly what customers see at the top of the homepage after
-          you save.
+          This is exactly what customers see at the top of the homepage. The
+          picture updates the moment you select or upload one; text updates
+          when you save it.
         </p>
       </Panel>
     </div>
@@ -1101,7 +1544,25 @@ export function SettingsSection({ token }: { token: string }) {
   const queryClient = useQueryClient();
   const { navigate } = useStore();
   const settings = useQuery({ queryKey: ["admin-settings", token], queryFn: () => api.adminGetSettings({ token }) });
-  const supabase = useQuery({ queryKey: ["supabase-status"], queryFn: () => api.getSupabaseStatus({}) });
+  const supabase = useQuery({ queryKey: ["supabase-status"], queryFn: () => api.getSupabaseStatus({}), retry: false });
+  const notifications = useQuery({
+    queryKey: ["admin-notifications", token],
+    queryFn: () => api.adminNotificationStatus({ token }),
+    retry: false,
+  });
+  const [testResult, setTestResult] = useState<{ sent: boolean; message: string } | null>(null);
+  const sendTest = useMutation({
+    mutationFn: () => api.adminSendTestNotification({ token }),
+    onSuccess: (result) => {
+      setTestResult(result);
+      void queryClient.invalidateQueries({ queryKey: ["admin-notifications"] });
+    },
+    onError: (err) =>
+      setTestResult({
+        sent: false,
+        message: err instanceof Error ? err.message : "The test email could not be sent.",
+      }),
+  });
   const [form, setForm] = useState<Record<string, string> | null>(null);
   const [msg, setMsg] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -1124,7 +1585,7 @@ export function SettingsSection({ token }: { token: string }) {
     { key: "delivery_fee", label: "Delivery fee (Rs.)", type: "number", hint: "Charged below the free-delivery threshold." },
     { key: "free_delivery_above", label: "Free delivery above (Rs.)", type: "number" },
     { key: "contact_email", label: "Contact email", type: "email" },
-    { key: "contact_phone", label: "Contact phone" },
+    { key: "contact_phone", label: "Contact phone", type: "tel", hint: "Shown in the footer and Contact page. Leave blank to hide it until you add your real number." },
   ];
 
   return (
@@ -1144,7 +1605,7 @@ export function SettingsSection({ token }: { token: string }) {
             {fields.map((f) => (
               <div key={f.key} className={f.key === "announcement" || f.key === "store_name" ? "sm:col-span-2" : ""}>
                 <label htmlFor={`set-${f.key}`} className={aLabel}>{f.label}</label>
-                <input id={`set-${f.key}`} type={f.type ?? "text"} value={values[f.key] ?? ""} onChange={(e) => set(f.key, e.target.value)} className={aInput} />
+                <input id={`set-${f.key}`} type={f.type ?? "text"} value={values[f.key] ?? ""} onChange={(e) => set(f.key, e.target.value)} placeholder={f.key === "contact_phone" ? "Enter your phone number" : undefined} autoComplete={f.key === "contact_phone" ? "tel" : undefined} className={aInput} />
                 {f.hint && <p className="mt-1 text-xs font-light text-[#81796e]">{f.hint}</p>}
               </div>
             ))}
@@ -1163,11 +1624,81 @@ export function SettingsSection({ token }: { token: string }) {
               <Database size={16} className="mt-0.5 shrink-0 text-[#a98850]" />
               <span>
                 Project <span className="font-medium text-[#29251f]">{supabase.data?.projectRef ?? "ubwejecxsgcodjpbwcxd"}</span> —{" "}
-                {supabase.isPending ? "checking…" : supabase.data?.schemaReady ? "all tables live." : `${supabase.data?.tables.filter((t) => t.exists).length ?? 0} of ${supabase.data?.tables.length ?? 13} tables live.`}
+                {supabase.isPending
+                  ? "checking…"
+                  : supabase.isError
+                    ? "status could not be loaded."
+                    : supabase.data?.schemaReady
+                      ? "all tables live."
+                      : `${supabase.data?.tables.filter((t) => t.exists).length ?? 0} of ${supabase.data?.tables.length ?? 14} tables live.`}
               </span>
             </p>
             <p>The admin panel and the storefront share this one Supabase project and database. Catalogue writes in Supabase stay admin-only under Row Level Security.</p>
-            <button type="button" onClick={() => navigate({ name: "supabase" })} className={aBtnGhost}>Open Supabase Setup</button>
+            <div className="flex flex-wrap gap-2">
+              <button type="button" onClick={() => navigate({ name: "supabase" })} className={aBtnGhost}>Open Supabase Setup</button>
+              <button type="button" onClick={() => void supabase.refetch()} className={aBtnGhost}>Check again</button>
+            </div>
+          </div>
+        </Panel>
+        <Panel title="Email notifications">
+          <div className="space-y-3 text-sm font-light leading-relaxed text-[#5c554b]">
+            <p className="flex items-start gap-2">
+              <Mail size={16} className="mt-0.5 shrink-0 text-[#a98850]" />
+              <span>
+                Every <span className="font-medium text-[#29251f]">new order</span> and every{" "}
+                <span className="font-medium text-[#29251f]">new contact message</span> emails you at{" "}
+                <span className="font-medium text-[#29251f]">
+                  {notifications.data?.recipientEmail ?? "your admin email"}
+                </span>{" "}
+                through Resend (from onboarding@resend.dev — no domain needed while this is the same
+                email as your Resend account).
+              </span>
+            </p>
+            <p>
+              {notifications.isPending
+                ? "Checking notification setup…"
+                : notifications.isError
+                  ? "Notification status could not be loaded."
+                  : notifications.data?.functionDeployed && notifications.data?.resendConfigured
+                    ? "Setup complete — notifications are live."
+                    : notifications.data?.functionDeployed
+                      ? "The notify-admin function is deployed, but the RESEND_API_KEY secret is not set yet."
+                      : "One-time setup still needed: re-run the updated setup SQL, deploy the notify-admin Edge Function (JWT verification off), and add the RESEND_API_KEY secret (Sending access) in Supabase → Edge Functions → Secrets."}
+            </p>
+            {notifications.data?.last && (
+              <p>
+                Last notification: {notifications.data.last.kind} — {notifications.data.last.status}
+                {notifications.data.last.detail ? ` (${notifications.data.last.detail})` : ""},{" "}
+                {new Date(notifications.data.last.createdAt).toLocaleString()}
+              </p>
+            )}
+            <div className="flex flex-wrap items-center gap-2">
+              <button
+                type="button"
+                disabled={sendTest.isPending}
+                onClick={() => {
+                  setTestResult(null);
+                  sendTest.mutate();
+                }}
+                className={aBtnGhost}
+              >
+                {sendTest.isPending ? "Sending test…" : "Send test email"}
+              </button>
+              <button type="button" onClick={() => void notifications.refetch()} className={aBtnGhost}>
+                Check again
+              </button>
+            </div>
+            {testResult && (
+              <p role="status" className={testResult.sent ? "text-[#4c6b4f]" : "text-[#9b3b32]"}>
+                {testResult.message}
+              </p>
+            )}
+          </div>
+        </Panel>
+        <Panel title="Payments">
+          <div className="space-y-2 text-sm font-light leading-relaxed text-[#5c554b]">
+            <p><span className="font-medium text-[#29251f]">Cash on Delivery</span> — active at checkout.</p>
+            <p><span className="font-medium text-[#29251f]">Online Payment</span> — coming soon. It is shown at checkout as unavailable and cannot be selected until a payment provider is connected.</p>
           </div>
         </Panel>
         <Panel title="Security & roles">
@@ -1184,3 +1715,549 @@ export function SettingsSection({ token }: { token: string }) {
 }
 
 
+
+// ------------------------------------------------------------ STORIES
+
+type AdminStory = ApiResponse<typeof api, "adminListStories">["stories"][number];
+
+interface StoryFormState {
+  id: number;
+  title: string;
+  caption: string;
+  source: "library" | "upload" | "url";
+  mediaType: "image" | "video";
+  mediaKey: string;
+  mediaBlobKey: string | null;
+  originalBlobKey: string | null;
+  mediaUrl: string;
+  existingMediaUrl: string;
+  uploadName: string;
+  previewUrl: string;
+  linkType: "none" | "product" | "category";
+  linkSlug: string;
+  isPublished: boolean;
+  sortOrder: string;
+}
+
+const emptyStoryForm: StoryFormState = {
+  id: 0,
+  title: "",
+  caption: "",
+  source: "library",
+  mediaType: "image",
+  mediaKey: "earrings-oval",
+  mediaBlobKey: null,
+  originalBlobKey: null,
+  mediaUrl: "",
+  existingMediaUrl: "",
+  uploadName: "",
+  previewUrl: "",
+  linkType: "none",
+  linkSlug: "",
+  isPublished: true,
+  sortOrder: "0",
+};
+
+function storyFormFromRow(s: AdminStory): StoryFormState {
+  return {
+    id: s.id,
+    title: s.title,
+    caption: s.caption,
+    source: s.mediaBlobKey ? "upload" : s.mediaUrl ? "url" : "library",
+    mediaType: s.mediaType,
+    mediaKey: s.mediaKey || "earrings-oval",
+    mediaBlobKey: s.mediaBlobKey,
+    originalBlobKey: s.mediaBlobKey,
+    mediaUrl: s.mediaBlobKey ? "" : s.mediaUrl,
+    existingMediaUrl: s.mediaUrl,
+    uploadName: "",
+    previewUrl: "",
+    linkType: s.linkType,
+    linkSlug: s.linkSlug,
+    isPublished: s.isPublished,
+    sortOrder: String(s.sortOrder),
+  };
+}
+
+export function StoriesSection({ token }: { token: string }) {
+  const queryClient = useQueryClient();
+  const [form, setForm] = useState<StoryFormState>(emptyStoryForm);
+  const [error, setError] = useState<string | null>(null);
+  const [msg, setMsg] = useState<string | null>(null);
+  const [uploading, setUploading] = useState(false);
+  const [confirmDeleteId, setConfirmDeleteId] = useState<number | null>(null);
+
+  const stories = useQuery({
+    queryKey: ["admin-stories", token],
+    queryFn: () => api.adminListStories({ token }),
+  });
+  const products = useQuery({
+    queryKey: ["admin-products", token],
+    queryFn: () => api.adminListProducts({ token, search: "", categorySlug: "" }),
+  });
+  const categories = useQuery({
+    queryKey: ["admin-categories", token],
+    queryFn: () => api.adminListCategories({ token }),
+  });
+
+  const invalidate = () => {
+    void queryClient.invalidateQueries({ queryKey: ["admin-stories"] });
+    void queryClient.invalidateQueries({ queryKey: ["stories"] });
+  };
+
+  const save = useMutation({
+    mutationFn: () =>
+      api.adminSaveStory({
+        token,
+        id: form.id || undefined,
+        title: form.title.trim(),
+        caption: form.caption.trim(),
+        mediaType: form.source === "library" ? "image" : form.mediaType,
+        mediaKey: form.source === "library" ? form.mediaKey : "",
+        // Omit the blob key when it is unchanged on an edit so the
+        // existing upload is kept; send it (or null) when it changed.
+        mediaBlobKey:
+          form.id === 0
+            ? form.source === "upload"
+              ? form.mediaBlobKey
+              : null
+            : form.mediaBlobKey === form.originalBlobKey
+              ? undefined
+              : form.source === "upload"
+                ? form.mediaBlobKey
+                : null,
+        mediaUrl: form.source === "url" ? form.mediaUrl.trim() : "",
+        linkType: form.linkType,
+        linkSlug: form.linkType === "none" ? "" : form.linkSlug,
+        isPublished: form.isPublished,
+        sortOrder: Number(form.sortOrder) || 0,
+      }),
+    onSuccess: () => {
+      setMsg(
+        form.id
+          ? "Story updated — the homepage now shows the new version."
+          : "Story published — it is live at the top of the homepage.",
+      );
+      setForm(emptyStoryForm);
+      invalidate();
+    },
+    onError: (err) =>
+      setError(err instanceof Error ? err.message : "Could not save the story."),
+  });
+
+  const togglePublish = useMutation({
+    mutationFn: (s: AdminStory) =>
+      api.adminSaveStory({
+        token,
+        id: s.id,
+        title: s.title,
+        caption: s.caption,
+        mediaType: s.mediaType,
+        mediaKey: s.mediaKey,
+        mediaUrl: s.mediaBlobKey ? "" : s.mediaUrl,
+        linkType: s.linkType,
+        linkSlug: s.linkSlug,
+        isPublished: !s.isPublished,
+        sortOrder: s.sortOrder,
+      }),
+    onSuccess: (_res, s) => {
+      setMsg(s.isPublished ? `“${s.title}” is hidden from the homepage.` : `“${s.title}” is live again.`);
+      invalidate();
+    },
+    onError: (err) =>
+      setError(err instanceof Error ? err.message : "Could not change the story's visibility."),
+  });
+
+  const remove = useMutation({
+    mutationFn: (id: number) => api.adminDeleteStory({ token, id }),
+    onSuccess: () => {
+      setMsg("Story deleted permanently.");
+      setConfirmDeleteId(null);
+      invalidate();
+    },
+    onError: (err) =>
+      setError(err instanceof Error ? err.message : "Could not delete the story."),
+  });
+
+  const onFile = async (file: File) => {
+    setError(null);
+    setMsg(null);
+    setUploading(true);
+    try {
+      const { dataBase64, mimeType } = await fileToBase64(file);
+      const res = await api.adminUploadStoryMedia({ token, dataBase64, mimeType });
+      setForm((f) => ({
+        ...f,
+        source: "upload",
+        mediaBlobKey: res.blobKey,
+        mediaType: res.mediaType,
+        uploadName: file.name,
+        previewUrl: URL.createObjectURL(file),
+        existingMediaUrl: "",
+      }));
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "That file could not be uploaded.");
+    } finally {
+      setUploading(false);
+    }
+  };
+
+  const previewSrc =
+    form.source === "library"
+      ? img(form.mediaKey)
+      : form.source === "upload"
+        ? form.previewUrl || form.existingMediaUrl
+        : form.mediaUrl;
+  const previewIsVideo =
+    form.source !== "library" && form.mediaType === "video";
+
+  return (
+    <div className="grid gap-6 xl:grid-cols-[1fr_400px]">
+      <Panel
+        title={`Stories (${stories.data?.stories.length ?? 0})`}
+        action={
+          <span className="text-xs font-light normal-case tracking-normal text-[#81796e]">
+            Stories stay live until you hide or delete them — they never expire on their own. View counts show under each story here only, never on the store.
+          </span>
+        }
+      >
+        {stories.isPending ? (
+          <p className="font-light text-[#81796e]">Loading stories…</p>
+        ) : (stories.data?.stories.length ?? 0) === 0 ? (
+          <p className="font-light text-[#81796e]">
+            No stories yet. Create the first one with the form — it appears as
+            a circular story at the top of the homepage, just like Instagram.
+          </p>
+        ) : (
+          <ul className="divide-y divide-[#f1ede5]">
+            {(stories.data?.stories ?? []).map((s) => {
+              const src = s.mediaUrl || img(s.mediaKey);
+              return (
+                <li key={s.id} className="flex items-center gap-3 py-3">
+                  {s.mediaType === "video" ? (
+                    <video
+                      src={src}
+                      muted
+                      playsInline
+                      preload="metadata"
+                      aria-label={s.title}
+                      className="h-14 w-14 shrink-0 rounded-full object-cover"
+                    />
+                  ) : (
+                    <img
+                      src={src}
+                      alt=""
+                      className="h-14 w-14 shrink-0 rounded-full object-cover"
+                    />
+                  )}
+                  <span className="min-w-0 flex-1">
+                    <span className="flex flex-wrap items-center gap-2">
+                      <span className="font-medium">{s.title}</span>
+                      <span
+                        className={`px-2 py-0.5 text-[10px] font-semibold uppercase tracking-[0.12em] ${
+                          s.isPublished
+                            ? "bg-[#eef4ee] text-[#4c6b4f]"
+                            : "bg-[#f1ede5] text-[#81796e]"
+                        }`}
+                      >
+                        {s.isPublished ? "Live" : "Hidden"}
+                      </span>
+                      <span className="text-[10px] uppercase tracking-[0.12em] text-[#81796e]">
+                        {s.mediaType}
+                      </span>
+                    </span>
+                    <span className="block truncate text-xs font-light text-[#81796e]">
+                      {s.caption || "No caption"}
+                      {s.linkType !== "none" && s.linkLabel
+                        ? ` · Links to ${s.linkLabel}`
+                        : ""}
+                      {" "}· Added{" "}
+                      {new Date(s.createdAt).toLocaleDateString("en-PK", {
+                        day: "numeric",
+                        month: "short",
+                        year: "numeric",
+                      })}
+                    </span>
+                    <span className="mt-1 flex items-center gap-1.5 text-xs font-medium text-[#a98850]">
+                      <Eye size={13} />
+                      {s.viewCount} {s.viewCount === 1 ? "view" : "views"}
+                      <span className="font-light text-[#81796e]">(only you can see this)</span>
+                    </span>
+                  </span>
+                  <button
+                    type="button"
+                    aria-label={s.isPublished ? `Hide story ${s.title}` : `Publish story ${s.title}`}
+                    title={s.isPublished ? "Hide from homepage" : "Publish to homepage"}
+                    disabled={togglePublish.isPending}
+                    onClick={() => { setError(null); setMsg(null); togglePublish.mutate(s); }}
+                    className="flex h-9 w-9 shrink-0 items-center justify-center border border-[#e8e2d8] transition hover:border-[#c5a46d] disabled:opacity-50"
+                  >
+                    {s.isPublished ? <EyeOff size={15} /> : <Eye size={15} />}
+                  </button>
+                  <button
+                    type="button"
+                    aria-label={`Edit story ${s.title}`}
+                    onClick={() => { setError(null); setMsg(null); setForm(storyFormFromRow(s)); }}
+                    className="flex h-9 w-9 shrink-0 items-center justify-center border border-[#e8e2d8] transition hover:border-[#c5a46d]"
+                  >
+                    <Pencil size={15} />
+                  </button>
+                  {confirmDeleteId === s.id ? (
+                    <button
+                      type="button"
+                      aria-label={`Confirm delete story ${s.title}`}
+                      disabled={remove.isPending}
+                      onClick={() => remove.mutate(s.id)}
+                      className="shrink-0 bg-[#9c3d2e] px-3 py-2 text-[10px] font-semibold uppercase tracking-[0.12em] text-white disabled:opacity-50"
+                    >
+                      {remove.isPending ? "Deleting…" : "Confirm delete"}
+                    </button>
+                  ) : (
+                    <button
+                      type="button"
+                      aria-label={`Delete story ${s.title}`}
+                      onClick={() => setConfirmDeleteId(s.id)}
+                      className="flex h-9 w-9 shrink-0 items-center justify-center border border-[#e8e2d8] text-[#9c3d2e] transition hover:border-[#9c3d2e]"
+                    >
+                      <Trash2 size={15} />
+                    </button>
+                  )}
+                </li>
+              );
+            })}
+          </ul>
+        )}
+        {msg && (
+          <p role="status" className="mt-4 flex items-center gap-2 text-sm text-[#4c6b4f]">
+            <CheckCircle2 size={15} /> {msg}
+          </p>
+        )}
+        <div className="mt-4"><AError message={error} /></div>
+      </Panel>
+
+      <Panel title={form.id ? "Edit story" : "New story"}>
+        <form
+          onSubmit={(e: FormEvent) => {
+            e.preventDefault();
+            if (form.title.trim().length < 1) return setError("Please give the story a title.");
+            if (form.source === "upload" && !form.mediaBlobKey && !form.existingMediaUrl)
+              return setError("Please upload an image or video file first.");
+            if (form.source === "url" && !/^https:\/\//i.test(form.mediaUrl.trim()))
+              return setError("Please paste a media link starting with https://");
+            if (form.linkType !== "none" && !form.linkSlug)
+              return setError("Choose the product or collection this story links to.");
+            setError(null);
+            setMsg(null);
+            save.mutate();
+          }}
+          className="space-y-4"
+        >
+          <div>
+            <label htmlFor="story-title" className={aLabel}>Title (shown under the circle)</label>
+            <input id="story-title" {...FIELDS.adminSaveStory.title} value={form.title} onChange={(e) => setForm({ ...form, title: e.target.value })} className={aInput} placeholder="e.g. New Arrivals" />
+          </div>
+          <div>
+            <label htmlFor="story-caption" className={aLabel}>Caption (shown in the viewer)</label>
+            <textarea id="story-caption" {...FIELDS.adminSaveStory.caption} value={form.caption} onChange={(e) => setForm({ ...form, caption: e.target.value })} rows={2} className="w-full border border-[#e8e2d8] bg-white px-3.5 py-3 text-sm outline-none focus:border-[#c5a46d]" placeholder="A line or two about this story…" />
+          </div>
+
+          <fieldset>
+            <legend className={aLabel}>Story photo or video</legend>
+            <div className="flex flex-wrap gap-2" role="radiogroup" aria-label="Media source">
+              {(
+                [
+                  { key: "library", label: "Picture library" },
+                  { key: "upload", label: "Upload a file" },
+                  { key: "url", label: "Media link" },
+                ] as const
+              ).map((opt) => (
+                <button
+                  key={opt.key}
+                  type="button"
+                  role="radio"
+                  aria-checked={form.source === opt.key}
+                  onClick={() => setForm({ ...form, source: opt.key })}
+                  className={`px-3.5 py-2 text-[11px] font-semibold uppercase tracking-[0.12em] transition ${
+                    form.source === opt.key
+                      ? "bg-[#29251f] text-[#faf8f4]"
+                      : "border border-[#e8e2d8] bg-white hover:border-[#c5a46d]"
+                  }`}
+                >
+                  {opt.label}
+                </button>
+              ))}
+            </div>
+
+            {form.source === "library" && (
+              <div className="mt-3 grid grid-cols-3 gap-2 sm:grid-cols-4">
+                {IMAGE_KEYS.map((key) => {
+                  const selected = form.mediaKey === key;
+                  return (
+                    <button
+                      key={key}
+                      type="button"
+                      aria-label={`Use picture ${key}`}
+                      aria-pressed={selected}
+                      onClick={() => setForm({ ...form, mediaKey: key, mediaType: "image" })}
+                      className={`relative overflow-hidden ring-2 ring-offset-2 ring-offset-white ${selected ? "ring-[#c5a46d]" : "ring-transparent hover:ring-[#e8e2d8]"}`}
+                    >
+                      <img src={IMAGES[key]} alt="" className="aspect-square w-full object-cover" />
+                    </button>
+                  );
+                })}
+              </div>
+            )}
+
+            {form.source === "upload" && (
+              <div className="mt-3">
+                <label htmlFor="story-file" className="flex cursor-pointer items-center justify-center gap-2 border border-dashed border-[#c5a46d] bg-[#faf6ee] px-4 py-5 text-[11px] font-semibold uppercase tracking-[0.14em] text-[#a98850] transition hover:bg-[#f5edda]">
+                  <Upload size={15} />
+                  {uploading ? "Uploading…" : form.mediaBlobKey || form.existingMediaUrl ? "Replace the file" : "Choose an image or video"}
+                </label>
+                <input
+                  id="story-file"
+                  type="file"
+                  accept="image/*,video/*"
+                  className="sr-only"
+                  onChange={(e) => {
+                    const f = e.target.files?.[0];
+                    if (f) void onFile(f);
+                    e.target.value = "";
+                  }}
+                />
+                <p className="mt-2 text-xs font-light text-[#81796e]">
+                  Images up to 3 MB, videos up to 6 MB. Portrait (9:16) looks best.
+                  {form.uploadName ? ` Selected: ${form.uploadName}.` : ""}
+                  {!form.uploadName && form.existingMediaUrl ? " This story already has an uploaded file — uploading again replaces it." : ""}
+                </p>
+              </div>
+            )}
+
+            {form.source === "url" && (
+              <div className="mt-3 space-y-3">
+                <div>
+                  <label htmlFor="story-url" className={aLabel}>Media link (https://…)</label>
+                  <input id="story-url" {...FIELDS.adminSaveStory.mediaUrl} value={form.mediaUrl} onChange={(e) => setForm({ ...form, mediaUrl: e.target.value })} className={aInput} placeholder="https://…/story.mp4" />
+                </div>
+                <div>
+                  <span className={aLabel}>Link is a</span>
+                  <div className="flex gap-2">
+                    {(["image", "video"] as const).map((t) => (
+                      <button
+                        key={t}
+                        type="button"
+                        aria-pressed={form.mediaType === t}
+                        onClick={() => setForm({ ...form, mediaType: t })}
+                        className={`px-3.5 py-2 text-[11px] font-semibold uppercase tracking-[0.12em] transition ${form.mediaType === t ? "bg-[#29251f] text-[#faf8f4]" : "border border-[#e8e2d8] bg-white hover:border-[#c5a46d]"}`}
+                      >
+                        {t}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+              </div>
+            )}
+
+            {previewSrc && (
+              <div className="mt-4 flex items-center gap-3">
+                {previewIsVideo ? (
+                  <video src={previewSrc} muted playsInline preload="metadata" aria-label="Story preview" className="h-20 w-20 rounded-full object-cover" />
+                ) : (
+                  <img src={previewSrc} alt="Story preview" className="h-20 w-20 rounded-full object-cover" />
+                )}
+                <p className="flex items-center gap-1.5 text-xs font-light text-[#81796e]">
+                  <Play size={12} className="text-[#a98850]" /> Preview — this is the circle customers tap.
+                </p>
+              </div>
+            )}
+          </fieldset>
+
+          <div>
+            <label htmlFor="story-link-type" className={aLabel}>Story link (optional)</label>
+            <select
+              id="story-link-type"
+              value={form.linkType}
+              onChange={(e) => setForm({ ...form, linkType: e.target.value as StoryFormState["linkType"], linkSlug: "" })}
+              className="h-11 w-full border border-[#e8e2d8] bg-white px-3 text-sm outline-none focus:border-[#c5a46d]"
+            >
+              <option value="none">No link</option>
+              <option value="product">Link to a product</option>
+              <option value="category">Link to a collection</option>
+            </select>
+          </div>
+          {form.linkType === "product" && (
+            <div>
+              <label htmlFor="story-link-product" className={aLabel}>Product</label>
+              <select
+                id="story-link-product"
+                value={form.linkSlug}
+                onChange={(e) => setForm({ ...form, linkSlug: e.target.value })}
+                className="h-11 w-full border border-[#e8e2d8] bg-white px-3 text-sm outline-none focus:border-[#c5a46d]"
+              >
+                <option value="">Choose a product…</option>
+                {(products.data?.products ?? []).map((p) => (
+                  <option key={p.slug} value={p.slug}>{p.name}</option>
+                ))}
+              </select>
+            </div>
+          )}
+          {form.linkType === "category" && (
+            <div>
+              <label htmlFor="story-link-category" className={aLabel}>Collection</label>
+              <select
+                id="story-link-category"
+                value={form.linkSlug}
+                onChange={(e) => setForm({ ...form, linkSlug: e.target.value })}
+                className="h-11 w-full border border-[#e8e2d8] bg-white px-3 text-sm outline-none focus:border-[#c5a46d]"
+              >
+                <option value="">Choose a collection…</option>
+                {(categories.data?.categories ?? []).map((c) => (
+                  <option key={c.slug} value={c.slug}>{c.name}</option>
+                ))}
+              </select>
+            </div>
+          )}
+
+          <div className="grid grid-cols-2 gap-4">
+            <div>
+              <label htmlFor="story-sort" className={aLabel}>Display order</label>
+              <input id="story-sort" {...FIELDS.adminSaveStory.sortOrder} type="number" value={form.sortOrder} onChange={(e) => setForm({ ...form, sortOrder: e.target.value })} className={aInput} />
+            </div>
+            <div className="flex items-end pb-1">
+              <label className="flex cursor-pointer items-center gap-3 text-sm">
+                <input
+                  type="checkbox"
+                  checked={form.isPublished}
+                  onChange={(e) => setForm({ ...form, isPublished: e.target.checked })}
+                  className="h-5 w-5 accent-[#c5a46d]"
+                />
+                Published (visible on homepage)
+              </label>
+            </div>
+          </div>
+
+          <AError message={error} />
+          {msg && (
+            <p role="status" className="flex items-center gap-2 text-sm text-[#4c6b4f]">
+              <CheckCircle2 size={15} /> {msg}
+            </p>
+          )}
+          <div className="flex gap-3">
+            <button type="submit" disabled={save.isPending || uploading} className={aBtn}>
+              {save.isPending ? "Saving…" : form.id ? "Save changes" : "Publish story"}
+            </button>
+            {form.id > 0 && (
+              <button type="button" onClick={() => setForm(emptyStoryForm)} className={aBtnGhost}>
+                <X size={14} /> Cancel edit
+              </button>
+            )}
+          </div>
+          <p className="text-xs font-light text-[#81796e]">
+            Stories never expire automatically. Hide one to take it off the
+            homepage without losing it; delete is permanent.
+          </p>
+        </form>
+      </Panel>
+    </div>
+  );
+}
