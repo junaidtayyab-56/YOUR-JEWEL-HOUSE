@@ -33,6 +33,7 @@ import type {
   Product,
   Review,
   SessionCustomer,
+  AdminStory,
   StorefrontCategory,
   Story,
   Subscriber,
@@ -138,6 +139,13 @@ interface OrderRow {
   payment_method: string;
   payment_status: string;
   status: string;
+  // Order-tracking columns (added by the updated setup SQL). Optional in
+  // the type so orders still load before that SQL has been re-run.
+  dispatched_at?: string | null;
+  delivered_at?: string | null;
+  eta_min_days?: number | null;
+  eta_max_days?: number | null;
+  tracking_message?: string | null;
   created_at: string;
 }
 interface OrderItemRow {
@@ -279,7 +287,10 @@ function shapeAdminProduct(catalog: Catalog, row: ProductRow): AdminProduct {
 
 async function loadSettings(): Promise<Record<string, string>> {
   const { data, error } = await supabase.from("site_settings").select("key,value");
-  if (error || !data) return { ...SEED_SETTINGS };
+  // If settings cannot be read, never fall back to the default hero
+  // picture — the admin's chosen picture is unknown, so the hero slot
+  // stays empty rather than flashing the old/default image.
+  if (error || !data) return { ...SEED_SETTINGS, hero_visible: "false" };
   const out: Record<string, string> = { ...SEED_SETTINGS };
   for (const row of data as Array<{ key: string; value: string }>) out[row.key] = row.value;
   return out;
@@ -379,6 +390,11 @@ function shapeOrder(row: OrderRow, items: OrderItemRow[]): Order {
     paymentMethod: row.payment_method,
     paymentStatus: row.payment_status,
     status: row.status,
+    dispatchedAt: row.dispatched_at ?? null,
+    deliveredAt: row.delivered_at ?? null,
+    etaMinDays: row.eta_min_days ?? null,
+    etaMaxDays: row.eta_max_days ?? null,
+    trackingMessage: row.tracking_message ?? "",
     supabaseSaved: true,
     supabaseNote: "This order is saved in your Supabase project.",
     createdAt: row.created_at,
@@ -438,9 +454,28 @@ interface CouponRow {
   discount_value: number;
   min_subtotal: number;
   is_active: boolean;
+  // Added by the updated setup SQL; optional so coupons still load
+  // before it has been re-run.
+  expires_at?: string | null;
+  first_order_only?: boolean | null;
+  usage_limit?: number | null;
 }
 
-async function couponDiscount(code: string, subtotal: number): Promise<{ discount: number; coupon: CouponRow }> {
+function couponErrorMessage(message: string): string | null {
+  if (message.includes("COUPON_EXPIRED")) return "This coupon has expired.";
+  if (message.includes("COUPON_FULLY_USED")) return "This coupon has already been fully used.";
+  if (message.includes("COUPON_FIRST_ORDER_ONLY")) return "This coupon is for a first order only.";
+  if (message.includes("COUPON_INVALID")) return "That coupon code is not valid.";
+  const min = message.match(/COUPON_MIN_SUBTOTAL:(\d+)/);
+  if (min) return `This coupon needs a subtotal of at least Rs. ${Number(min[1]).toLocaleString("en-PK")}.`;
+  return null;
+}
+
+async function couponDiscount(
+  code: string,
+  subtotal: number,
+  who?: { email?: string },
+): Promise<{ discount: number; coupon: CouponRow }> {
   const { data, error } = await supabase
     .from("coupons")
     .select("*")
@@ -449,6 +484,29 @@ async function couponDiscount(code: string, subtotal: number): Promise<{ discoun
   if (error) throw new Error("Coupons are unavailable until the Supabase setup SQL has been run.");
   const coupon = data as CouponRow | null;
   if (!coupon || !coupon.is_active) throw new Error("That coupon code is not valid.");
+  if (coupon.expires_at && new Date(coupon.expires_at).getTime() <= Date.now()) {
+    throw new Error("This coupon has expired.");
+  }
+  // Full rule check (usage limit + first-order-only need order history
+  // guests cannot read under RLS) through validate_coupon when the
+  // updated setup SQL is installed. place_order re-checks atomically.
+  const me = await currentProfile().catch(() => null);
+  const rpc = await supabase.rpc("validate_coupon", {
+    p_code: coupon.code,
+    p_subtotal: subtotal,
+    p_customer_id: me?.userId ?? null,
+    p_email: who?.email ?? me?.profile.email ?? "",
+  });
+  if (!rpc.error && rpc.data) {
+    const result = rpc.data as { discount?: number };
+    if (typeof result.discount === "number") {
+      return { discount: result.discount, coupon };
+    }
+  } else if (rpc.error) {
+    const friendly = couponErrorMessage(rpc.error.message ?? "");
+    if (friendly) throw new Error(friendly);
+    // Function not installed yet: fall through to the local checks.
+  }
   if (subtotal < coupon.min_subtotal) {
     throw new Error(`This coupon needs a subtotal of at least Rs. ${coupon.min_subtotal.toLocaleString("en-PK")}.`);
   }
@@ -528,6 +586,29 @@ async function shapeStory(row: StoryRow): Promise<Story> {
   };
 }
 
+// View counts live in the admin-only story_views table. Returns a map
+// of story UUID -> count; empty when the table does not exist yet
+// (updated setup.sql not re-run), so the Stories manager still loads
+// and simply shows 0 until the owner re-runs the SQL.
+async function loadStoryViewCounts(): Promise<Map<string, number>> {
+  const counts = new Map<string, number>();
+  const { data, error } = await supabase
+    .from("story_views")
+    .select("story_id, view_count");
+  if (error || !data) return counts;
+  for (const r of data as Array<{ story_id: string; view_count: number }>) {
+    counts.set(r.story_id, Number(r.view_count) || 0);
+  }
+  return counts;
+}
+
+async function shapeAdminStory(
+  row: StoryRow,
+  counts: Map<string, number>,
+): Promise<AdminStory> {
+  return { ...(await shapeStory(row)), viewCount: counts.get(row.id) ?? 0 };
+}
+
 export const api = {
   // ---------------------------------------------------------- catalogue
 
@@ -540,8 +621,12 @@ export const api = {
     const bySlug = new Map(shaped.map((p) => [p.slug, p]));
     const pick = (rows: ProductRow[]) =>
       rows.map((r) => bySlug.get(r.slug)).filter((p): p is Product => Boolean(p));
-    const newest = [...published].sort(
-      (a, b) => new Date(b.created_at).getTime() - new Date(a.created_at).getTime(),
+    const inStockFirst = (rows: ProductRow[]) =>
+      [...rows].sort((a, b) => Number(b.stock > 0) - Number(a.stock > 0));
+    const newest = inStockFirst(
+      [...published].sort(
+        (a, b) => new Date(b.created_at).getTime() - new Date(a.created_at).getTime(),
+      ),
     );
     return {
       settings,
@@ -552,9 +637,9 @@ export const api = {
         imageKey: c.image_key,
         productCount: counts.get(c.id) ?? 0,
       })),
-      featured: pick(published.filter((p) => p.is_featured)).slice(0, 4),
+      featured: pick(inStockFirst(published.filter((p) => p.is_featured))).slice(0, 4),
       newArrivals: pick(newest.slice(0, 8)),
-      bestSellers: pick(published.filter((p) => p.is_bestseller)).slice(0, 8),
+      bestSellers: pick(inStockFirst(published.filter((p) => p.is_bestseller))).slice(0, 8),
     };
   },
 
@@ -571,14 +656,30 @@ export const api = {
     const ceiling = published.reduce((m, r) => Math.max(m, r.sale_price ?? r.price), 0);
     let shaped = published.map((p) => shapeProduct(catalog, p));
     if (args.category) shaped = shaped.filter((p) => p.categorySlug === args.category);
+    let relevance = new Map<number, number>();
     if (args.search) {
-      const q = args.search.toLowerCase();
-      shaped = shaped.filter(
-        (p) =>
-          p.name.toLowerCase().includes(q) ||
-          p.description.toLowerCase().includes(q) ||
-          p.categoryName.toLowerCase().includes(q),
-      );
+      const q = args.search.trim().toLowerCase();
+      const words = (text: string) => text.toLowerCase().split(/[^a-z0-9]+/).filter(Boolean);
+      const singular = (w: string) => (w.endsWith("ies") ? `${w.slice(0, -3)}y` : w.replace(/s$/, ""));
+      const qWords = words(q).map(singular);
+      const score = (prod: Product) => {
+        const nameWords = words(prod.name).map(singular);
+        const catWords = words(prod.categoryName).map(singular);
+        let sc = 0;
+        for (const qw of qWords) {
+          if (nameWords.includes(qw)) sc += 60;
+          else if (nameWords.some((w) => w.startsWith(qw))) sc += 30;
+          if (catWords.includes(qw)) sc += 50;
+        }
+        if (sc === 0 && prod.description.toLowerCase().includes(q)) sc = 5;
+        return sc;
+      };
+      relevance = new Map(shaped.map((prod) => [prod.id, score(prod)]));
+      const hasStrong = [...relevance.values()].some((v) => v >= 30);
+      shaped = shaped.filter((prod) => {
+        const v = relevance.get(prod.id) ?? 0;
+        return hasStrong ? v >= 30 : v > 0;
+      });
     }
     if (args.maxPrice != null) shaped = shaped.filter((p) => (p.salePrice ?? p.price) <= args.maxPrice!);
     if (args.inStockOnly) shaped = shaped.filter((p) => p.stock > 0);
@@ -596,6 +697,11 @@ export const api = {
       default:
         shaped.sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime());
     }
+    shaped.sort((a, b) => {
+      const rel = (relevance.get(b.id) ?? 0) - (relevance.get(a.id) ?? 0);
+      if (rel !== 0) return rel;
+      return Number(b.stock > 0) - Number(a.stock > 0);
+    });
     return { products: shaped.slice(0, args.limit ?? 24), priceCeiling: ceiling };
   },
 
@@ -616,6 +722,7 @@ export const api = {
       }));
     const related = catalog.products
       .filter((p) => p.category_id === row.category_id && p.id !== row.id && p.is_published)
+      .sort((a, b) => Number(b.stock > 0) - Number(a.stock > 0))
       .slice(0, 4)
       .map((p) => shapeProduct(catalog, p));
     return { product, reviews, related };
@@ -896,24 +1003,33 @@ export const api = {
 
   async listActiveCoupons(_args: Record<string, never>): Promise<ApiResponses["listActiveCoupons"]> {
     void _args;
-    const { data } = await supabase
-      .from("coupons")
-      .select("*")
-      .eq("is_active", true)
-      .order("created_at", { ascending: true });
+    // Prefer the RPC: it also hides coupons whose usage limit is
+    // exhausted (order history guests cannot read under RLS).
+    const rpc = await supabase.rpc("list_active_coupons");
+    const data = !rpc.error && Array.isArray(rpc.data)
+      ? rpc.data
+      : (await supabase
+          .from("coupons")
+          .select("*")
+          .eq("is_active", true)
+          .order("created_at", { ascending: true })).data;
     return {
-      coupons: ((data ?? []) as CouponRow[]).map((c) => ({
-        code: c.code,
-        description: c.description,
-        discountType: (c.discount_type === "fixed" ? "fixed" : "percent") as "percent" | "fixed",
-        discountValue: c.discount_value,
-        minSubtotal: c.min_subtotal,
-      })),
+      coupons: ((data ?? []) as CouponRow[])
+        .filter((c) => !c.expires_at || new Date(c.expires_at).getTime() > Date.now())
+        .map((c) => ({
+          code: c.code,
+          description: c.description,
+          discountType: (c.discount_type === "fixed" ? "fixed" : "percent") as "percent" | "fixed",
+          discountValue: Number(c.discount_value),
+          minSubtotal: c.min_subtotal,
+          expiresAt: c.expires_at ?? null,
+          firstOrderOnly: Boolean(c.first_order_only),
+        })),
     };
   },
 
-  async validateCoupon(args: { code: string; subtotal: number }): Promise<ApiResponses["validateCoupon"]> {
-    const { discount, coupon } = await couponDiscount(args.code, args.subtotal);
+  async validateCoupon(args: { code: string; subtotal: number; token?: string; email?: string }): Promise<ApiResponses["validateCoupon"]> {
+    const { discount, coupon } = await couponDiscount(args.code, args.subtotal, { email: args.email });
     const settings = await loadSettings();
     return {
       code: coupon.code,
@@ -984,7 +1100,7 @@ export const api = {
     let discount = 0;
     let appliedCoupon: string | null = null;
     if (args.couponCode) {
-      const result = await couponDiscount(args.couponCode, subtotal);
+      const result = await couponDiscount(args.couponCode, subtotal, { email: args.email });
       discount = result.discount;
       appliedCoupon = result.coupon.code;
     }
@@ -1063,6 +1179,8 @@ export const api = {
     if (rpcMessage.includes("ITEM_UNAVAILABLE:")) {
       throw new Error("One of the items in your bag is no longer available.");
     }
+    const couponFriendly = couponErrorMessage(rpcMessage);
+    if (couponFriendly) throw new Error(couponFriendly);
     const functionMissing =
       rpcError?.code === "PGRST202" || rpcMessage.includes("Could not find the function");
     if (!functionMissing) {
@@ -1186,6 +1304,32 @@ export const api = {
     return { order: shapeOrder(row, (itemData ?? []) as OrderItemRow[]) };
   },
 
+  async trackOrder(args: { orderNumber: string; contact: string }): Promise<ApiResponses["trackOrder"]> {
+    const { data, error } = await supabase.rpc("track_order", {
+      p_order_number: args.orderNumber.trim().toUpperCase(),
+      p_contact: args.contact.trim(),
+    });
+    if (error) {
+      if (error.code === "PGRST202" || (error.message ?? "").includes("Could not find the function")) {
+        throw new Error(
+          "Guest tracking needs the updated setup SQL run once in Supabase (see the Supabase Setup page), then it works without an account.",
+        );
+      }
+      throw new Error(error.message);
+    }
+    if (!data) return { order: null };
+    const result = data as { order: OrderRow; items: OrderItemRow[] };
+    const itemRows = (result.items ?? []).map((i) => ({
+      order_id: result.order.id,
+      product_id: i.product_id,
+      product_name: i.product_name,
+      image_key: i.image_key,
+      unit_price: i.unit_price,
+      quantity: i.quantity,
+    }));
+    return { order: shapeOrder(result.order, itemRows) };
+  },
+
   // ---------------------------------------------------------- reviews, newsletter, contact
 
   async addReview(args: {
@@ -1254,39 +1398,81 @@ export const api = {
   // ---------------------------------------------------------- Supabase status & sync
 
   async getSupabaseStatus(_args?: Record<string, never>): Promise<ApiResponses["getSupabaseStatus"]> {
-    let authReachable = false;
-    try {
-      const res = await fetch(`${SUPABASE_URL}/auth/v1/health`, {
-        headers: { apikey: (import.meta.env.VITE_SUPABASE_ANON_KEY as string) ?? "" },
-      });
-      authReachable = res.ok;
-    } catch {
-      authReachable = false;
-    }
-    const tables: SupabaseStatus["tables"] = [];
-    for (const name of SUPABASE_TABLES) {
-      const { count, error } = await supabase
-        .from(name)
-        .select("*", { count: "exact", head: true });
-      tables.push({ name, exists: !error, rows: error ? null : (count ?? 0) });
-    }
-    // contact_messages is an extra table used by the standalone build.
-    const extra = await supabase.from("contact_messages").select("*", { count: "exact", head: true });
-    tables.push({ name: "contact_messages", exists: !extra.error, rows: extra.error ? null : (extra.count ?? 0) });
-    // The atomic place_order function: probed read-only through the
-    // PostgREST root document, which lists every exposed RPC.
-    let placeOrderReady = false;
-    try {
-      const res = await fetch(`${SUPABASE_URL}/rest/v1/`, {
-        headers: { apikey: (import.meta.env.VITE_SUPABASE_ANON_KEY as string) ?? "" },
-      });
-      if (res.ok) {
-        const doc = (await res.json()) as { paths?: Record<string, unknown> };
-        placeOrderReady = !!doc.paths && "/rpc/place_order" in doc.paths;
+    void _args;
+    // Every probe is time-bounded and they run in parallel, so the
+    // Admin Settings status can never sit on "checking…" forever.
+    const timeoutMs = 12000;
+    const withTimeout = async <T,>(promise: PromiseLike<T>, fallback: T): Promise<T> => {
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      try {
+        return await Promise.race([
+          Promise.resolve(promise),
+          new Promise<T>((resolve) => {
+            timer = setTimeout(() => resolve(fallback), timeoutMs);
+          }),
+        ]);
+      } catch {
+        return fallback;
+      } finally {
+        if (timer) clearTimeout(timer);
       }
-    } catch {
-      placeOrderReady = false;
-    }
+    };
+    const anonKey = (import.meta.env.VITE_SUPABASE_ANON_KEY as string) ?? "";
+    const authPromise = withTimeout(
+      fetch(`${SUPABASE_URL}/auth/v1/health`, {
+        headers: { apikey: anonKey },
+        signal: AbortSignal.timeout(timeoutMs),
+      }).then((res) => res.ok),
+      false,
+    );
+    const tableNames = [...SUPABASE_TABLES, "contact_messages"];
+    const tablesPromise = Promise.all(
+      tableNames.map(async (name) => {
+        const result = await withTimeout(
+          supabase.from(name).select("*", { count: "exact", head: true }),
+          { count: null, error: { message: "timeout" } } as { count: number | null; error: { message: string } | null },
+        );
+        return {
+          name,
+          exists: !result.error,
+          rows: result.error ? null : (result.count ?? 0),
+        };
+      }),
+    );
+    // PostgREST's root document is not readable with the anon key,
+    // so probe place_order with an empty item list: it raises
+    // EMPTY_ORDER before writing anything (no order, no stock
+    // change). A missing function reports PGRST202 instead.
+    const placeOrderPromise = withTimeout(
+      supabase
+        .rpc("place_order", {
+          p_order_number: "",
+          p_customer_id: null,
+          p_customer_name: "",
+          p_email: "",
+          p_phone: "",
+          p_street: "",
+          p_city: "",
+          p_postal_code: "",
+          p_instructions: "",
+          p_coupon_code: "",
+          p_discount: 0,
+          p_delivery_fee: 0,
+          p_items: [],
+        })
+        .then(({ error }) => {
+          if (!error) return true;
+          if (error.message.includes("EMPTY_ORDER")) return true;
+          if (error.code === "PGRST202") return false;
+          return true;
+        }),
+      false,
+    );
+    const [authReachable, tables, placeOrderReady] = await Promise.all([
+      authPromise,
+      tablesPromise,
+      placeOrderPromise,
+    ]);
     const schemaReady = tables.every((t) => t.exists);
     const missing = tables.filter((t) => !t.exists).map((t) => t.name);
     return {
@@ -1845,6 +2031,9 @@ export const api = {
     orderId: number;
     status: "placed" | "confirmed" | "processing" | "shipped" | "delivered" | "cancelled" | "returned";
     paymentStatus?: string;
+    etaMinDays?: number | null;
+    etaMaxDays?: number | null;
+    trackingMessage?: string;
   }): Promise<ApiResponses["adminUpdateOrderStatus"]> {
     await requireAdminProfile();
     const orderUuid = uuid(args.orderId);
@@ -1855,6 +2044,18 @@ export const api = {
       .maybeSingle();
     const currentRow = current as OrderRow | null;
     if (!currentRow) throw new Error("Order not found.");
+    // Resolve the final estimated delivery window after this update.
+    const etaMinDays = args.etaMinDays !== undefined ? args.etaMinDays : (currentRow.eta_min_days ?? null);
+    const etaMaxDays = args.etaMaxDays !== undefined ? args.etaMaxDays : (currentRow.eta_max_days ?? null);
+    if ((etaMinDays == null) !== (etaMaxDays == null)) {
+      throw new Error("Set both ends of the estimated delivery time, for example 4 to 6 days.");
+    }
+    if (etaMinDays != null && etaMaxDays != null && etaMaxDays < etaMinDays) {
+      throw new Error("The estimated delivery time must end on or after the day it starts, for example 4 to 6 days.");
+    }
+    if (args.status === "shipped" && etaMinDays == null) {
+      throw new Error("When you dispatch an order, set how many days it will take to reach the customer, for example 4 to 6 days.");
+    }
     let paymentStatus = args.paymentStatus || currentRow.payment_status;
     if (args.status === "delivered" && currentRow.payment_method === "cod") paymentStatus = "paid";
     if (args.status === "cancelled" && currentRow.status !== "cancelled") {
@@ -1872,13 +2073,40 @@ export const api = {
       }
       invalidateCatalog();
     }
+    const nowIso = new Date().toISOString();
+    const patch: Record<string, unknown> = {
+      status: args.status,
+      payment_status: paymentStatus,
+      eta_min_days: etaMinDays,
+      eta_max_days: etaMaxDays,
+      // The dispatch moment anchors the expected delivery dates; it is
+      // stamped the first time the order goes on its way and cleared if
+      // the admin moves the order back before dispatch.
+      dispatched_at:
+        args.status === "shipped"
+          ? (currentRow.dispatched_at ?? nowIso)
+          : args.status === "delivered" || args.status === "returned" || args.status === "cancelled"
+            ? (currentRow.dispatched_at ?? null)
+            : null,
+      delivered_at:
+        args.status === "delivered" ? (currentRow.delivered_at ?? nowIso) : null,
+    };
+    if (args.trackingMessage !== undefined) patch.tracking_message = args.trackingMessage.trim();
     const { data, error } = await supabase
       .from("orders")
-      .update({ status: args.status, payment_status: paymentStatus })
+      .update(patch)
       .eq("id", orderUuid)
       .select("*")
       .single();
-    if (error || !data) throw new Error(error?.message ?? "Could not update the order.");
+    if (error || !data) {
+      const message = error?.message ?? "Could not update the order.";
+      if (/dispatched_at|delivered_at|eta_min_days|eta_max_days|tracking_message|schema cache/i.test(message)) {
+        throw new Error(
+          "Order tracking is not installed in Supabase yet — run the updated supabase/setup.sql once in the Supabase SQL Editor, then save the tracking update again.",
+        );
+      }
+      throw new Error(message);
+    }
     const { data: itemData } = await supabase
       .from("order_items")
       .select("*")
@@ -1955,6 +2183,16 @@ export const api = {
     await requireAdminProfile();
     const { data, error } = await supabase.from("coupons").select("*").order("created_at", { ascending: false });
     if (error) throw new Error(error.message);
+    const { data: orderData } = await supabase
+      .from("orders")
+      .select("coupon_code, status")
+      .not("coupon_code", "is", null);
+    const usedByCode = new Map<string, number>();
+    for (const o of (orderData ?? []) as Array<{ coupon_code: string | null; status: string }>) {
+      if (o.coupon_code && o.status !== "cancelled") {
+        usedByCode.set(o.coupon_code, (usedByCode.get(o.coupon_code) ?? 0) + 1);
+      }
+    }
     return {
       coupons: ((data ?? []) as CouponRow[]).map((c): Coupon => ({
         id: num(c.id),
@@ -1964,6 +2202,10 @@ export const api = {
         discountValue: Number(c.discount_value),
         minSubtotal: c.min_subtotal,
         isActive: c.is_active,
+        expiresAt: c.expires_at ?? null,
+        firstOrderOnly: Boolean(c.first_order_only),
+        usageLimit: c.usage_limit ?? null,
+        usedCount: usedByCode.get(c.code) ?? 0,
       })),
     };
   },
@@ -1977,9 +2219,12 @@ export const api = {
     discountValue: number;
     minSubtotal?: number;
     isActive?: boolean;
+    expiresAt?: string | null;
+    firstOrderOnly?: boolean;
+    usageLimit?: number | null;
   }): Promise<ApiResponses["adminSaveCoupon"]> {
     await requireAdminProfile();
-    const payload = {
+    const basePayload = {
       code: args.code.trim().toUpperCase(),
       description: args.description ?? "",
       discount_type: args.discountType,
@@ -1987,14 +2232,34 @@ export const api = {
       min_subtotal: args.minSubtotal ?? 0,
       is_active: args.isActive ?? true,
     };
-    if (args.id) {
-      const { error } = await supabase.from("coupons").update(payload).eq("id", uuid(args.id));
-      if (error) throw new Error(error.message);
-      return { id: args.id };
+    const payload = {
+      ...basePayload,
+      expires_at: args.expiresAt ?? null,
+      first_order_only: args.firstOrderOnly ?? false,
+      usage_limit: args.usageLimit ?? null,
+    };
+    const hasRules = Boolean(args.expiresAt || args.firstOrderOnly || args.usageLimit);
+    const missingColumns = (message: string) =>
+      /expires_at|first_order_only|usage_limit|schema cache|column/.test(message);
+    const save = async (body: typeof payload | typeof basePayload) =>
+      args.id
+        ? supabase.from("coupons").update(body).eq("id", uuid(args.id)).select("id").single()
+        : supabase.from("coupons").insert(body).select("id").single();
+    let result = await save(payload);
+    if (result.error && missingColumns(result.error.message ?? "")) {
+      if (hasRules) {
+        throw new Error(
+          "Expiry, first-order-only and usage-limit need the updated setup SQL run once in Supabase (see the Supabase Setup page), then save the coupon again.",
+        );
+      }
+      // No new rules set: save the classic fields so coupons keep
+      // working before the updated SQL has been re-run.
+      result = await save(basePayload);
     }
-    const { data, error } = await supabase.from("coupons").insert(payload).select("id").single();
-    if (error || !data) throw new Error(error?.message ?? "Could not save the coupon.");
-    return { id: num((data as { id: string }).id) };
+    if (result.error || !result.data) {
+      throw new Error(result.error?.message ?? "Could not save the coupon.");
+    }
+    return { id: args.id ?? num((result.data as { id: string }).id) };
   },
 
   async adminDeleteCoupon(args: { token: string; id: number }): Promise<{ ok: true }> {
@@ -2054,6 +2319,8 @@ export const api = {
   // ---------------------------------------------------------- stories
   // Stories never expire automatically: published stories stay live
   // until an admin hides (is_published = false) or deletes them.
+  // Watching a story records one view; the count is admin-only and
+  // never appears on the storefront.
 
   async listStories(_args?: Record<string, never>): Promise<ApiResponses["listStories"]> {
     void _args;
@@ -2067,16 +2334,36 @@ export const api = {
     return { stories: await Promise.all((data as StoryRow[]).map(shapeStory)) };
   },
 
+  async recordStoryView(args: { id: number }): Promise<ApiResponses["recordStoryView"]> {
+    // Narrow SECURITY DEFINER function: increments the count of a
+    // published story by one, nothing else. Best-effort — a missing
+    // function (setup.sql not re-run yet) must never break viewing.
+    await supabase
+      .rpc("record_story_view", { p_story_id: uuid(args.id) })
+      .then(
+        () => undefined,
+        () => undefined,
+      );
+    return { ok: true as const };
+  },
+
   async adminListStories(args: { token: string }): Promise<ApiResponses["adminListStories"]> {
     void args;
     await requireAdminProfile();
-    const { data, error } = await supabase
-      .from("stories")
-      .select("*")
-      .order("sort_order", { ascending: true })
-      .order("created_at", { ascending: false });
+    const [{ data, error }, counts] = await Promise.all([
+      supabase
+        .from("stories")
+        .select("*")
+        .order("sort_order", { ascending: true })
+        .order("created_at", { ascending: false }),
+      loadStoryViewCounts(),
+    ]);
     if (error) throw new Error(error.message);
-    return { stories: await Promise.all(((data ?? []) as StoryRow[]).map(shapeStory)) };
+    return {
+      stories: await Promise.all(
+        ((data ?? []) as StoryRow[]).map((row) => shapeAdminStory(row, counts)),
+      ),
+    };
   },
 
   async adminUploadStoryMedia(args: {
@@ -2155,11 +2442,12 @@ export const api = {
         .select("*")
         .single();
       if (error) throw new Error(error.message);
-      return { story: await shapeStory(data as StoryRow) };
+      const counts = await loadStoryViewCounts();
+      return { story: await shapeAdminStory(data as StoryRow, counts) };
     }
     const { data, error } = await supabase.from("stories").insert(row).select("*").single();
     if (error) throw new Error(error.message);
-    return { story: await shapeStory(data as StoryRow) };
+    return { story: await shapeAdminStory(data as StoryRow, new Map()) };
   },
 
   async adminDeleteStory(args: { token: string; id: number }): Promise<ApiResponses["adminDeleteStory"]> {
@@ -2190,9 +2478,13 @@ export const api = {
     const allowed = [
       "store_name", "announcement", "delivery_fee", "free_delivery_above",
       "contact_email", "contact_phone",
-      // Homepage hero CMS (Admin -> Homepage)
-      "hero_image_key", "hero_visible", "hero_eyebrow", "hero_title_top",
-      "hero_title_accent", "hero_subtitle", "hero_caption_kicker", "hero_caption",
+      // Homepage hero CMS (Admin -> Homepage). hero_image_url is
+      // deliberately not writable here — only adminUploadHeroImage
+      // sets it, so a stale form can never point the hero at a
+      // deleted upload.
+      "hero_image_key", "hero_image_source", "hero_visible", "hero_eyebrow",
+      "hero_title_top", "hero_title_accent", "hero_subtitle",
+      "hero_caption_kicker", "hero_caption",
     ];
     const rows = Object.entries(args.settings)
       .filter(([k]) => allowed.includes(k))
@@ -2202,6 +2494,135 @@ export const api = {
       if (error) throw new Error(error.message);
     }
     return { ok: true as const };
+  },
+
+  // Email notifications: database triggers (setup.sql) call the
+  // notify-admin Edge Function on every new order / contact message,
+  // and it emails the admin profiles through Resend. The Resend API
+  // key is an Edge Function secret (RESEND_API_KEY) — never in code.
+  async adminNotificationStatus(args: {
+    token: string;
+  }): Promise<ApiResponses["adminNotificationStatus"]> {
+    void args.token;
+    const me = await requireAdminProfile();
+    let functionDeployed = false;
+    let resendConfigured = false;
+    try {
+      const res = await fetch(`${SUPABASE_URL}/functions/v1/notify-admin`);
+      if (res.ok) {
+        functionDeployed = true;
+        const data: unknown = await res.json().catch(() => null);
+        resendConfigured =
+          data !== null &&
+          typeof data === "object" &&
+          (data as Record<string, unknown>)["resendConfigured"] === true;
+      }
+    } catch {
+      // Function not deployed yet — reported honestly in Settings.
+    }
+    const { data } = await supabase
+      .from("email_notifications")
+      .select("kind,status,detail,created_at")
+      .order("created_at", { ascending: false })
+      .limit(1);
+    const last = (data ?? [])[0] as
+      | { kind: string; status: string; detail: string; created_at: string }
+      | undefined;
+    return {
+      recipientEmail: me.profile.email,
+      functionDeployed,
+      resendConfigured,
+      last: last
+        ? {
+            kind: last.kind,
+            status: last.status,
+            detail: last.detail,
+            createdAt: last.created_at,
+          }
+        : null,
+    };
+  },
+
+  async adminSendTestNotification(args: {
+    token: string;
+  }): Promise<ApiResponses["adminSendTestNotification"]> {
+    void args.token;
+    await requireAdminProfile();
+    const { data, error } = await supabase.functions.invoke("notify-admin", {
+      body: { kind: "test" },
+    });
+    if (error) {
+      return {
+        sent: false,
+        message:
+          "The notify-admin Edge Function could not be reached. Deploy supabase/functions/notify-admin (JWT verification off), add the RESEND_API_KEY secret, then test again.",
+      };
+    }
+    const record =
+      data !== null && typeof data === "object"
+        ? (data as Record<string, unknown>)
+        : {};
+    return {
+      sent: record["sent"] === true,
+      message:
+        typeof record["message"] === "string"
+          ? record["message"]
+          : "The test email could not be sent. Please try again.",
+    };
+  },
+
+  // Uploads the admin's own photo to the public brand-assets bucket
+  // (admin-only writes under the storage RLS policies in setup.sql)
+  // and applies it as the homepage hero picture straight away. The
+  // built-in picture library remains available in Admin -> Homepage.
+  async adminUploadHeroImage(args: {
+    token: string;
+    dataBase64: string;
+    mimeType: string;
+  }): Promise<ApiResponses["adminUploadHeroImage"]> {
+    void args.token;
+    await requireAdminProfile();
+    const allowedTypes: Record<string, string> = {
+      "image/jpeg": "jpg",
+      "image/png": "png",
+      "image/webp": "webp",
+      "image/gif": "gif",
+    };
+    const ext = allowedTypes[args.mimeType.toLowerCase()];
+    if (!ext) {
+      throw new Error("Please choose a JPG, PNG or WebP photo for the homepage hero.");
+    }
+    const bytes = Uint8Array.from(atob(args.dataBase64), (c) => c.charCodeAt(0));
+    if (bytes.length > 5_200_000) {
+      throw new Error("That photo is larger than 5 MB. Please choose a smaller photo.");
+    }
+    const before = await loadSettings();
+    const oldUrl = before["hero_image_url"] ?? "";
+    const path = `hero/hero-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}.${ext}`;
+    const { error: uploadError } = await supabase.storage
+      .from("brand-assets")
+      .upload(path, bytes, { contentType: args.mimeType, upsert: false });
+    if (uploadError) throw new Error(uploadError.message);
+    const url = supabase.storage.from("brand-assets").getPublicUrl(path).data.publicUrl;
+    const { error } = await supabase.from("site_settings").upsert(
+      [
+        { key: "hero_image_source", value: "upload" },
+        { key: "hero_image_url", value: url },
+        { key: "hero_visible", value: "true" },
+      ],
+      { onConflict: "key" },
+    );
+    if (error) throw new Error(error.message);
+    // The replaced upload is freed only after the new one is live.
+    const marker = "/brand-assets/";
+    const i = oldUrl.indexOf(marker);
+    if (i >= 0) {
+      const oldPath = decodeURIComponent(oldUrl.slice(i + marker.length));
+      if (oldPath && oldPath !== path) {
+        await supabase.storage.from("brand-assets").remove([oldPath]).catch(() => undefined);
+      }
+    }
+    return { url, blobKey: path };
   },
 };
 
@@ -2240,12 +2661,15 @@ export interface ApiResponses {
       discountType: "percent" | "fixed";
       discountValue: number;
       minSubtotal: number;
+      expiresAt: string | null;
+      firstOrderOnly: boolean;
     }>;
   };
   validateCoupon: { code: string; description: string; discount: number; deliveryFee: number };
   placeOrder: { order: Order };
   listMyOrders: { orders: Order[] };
   getOrderConfirmation: { order: Order | null };
+  trackOrder: { order: Order | null };
   addReview: { id: number };
   subscribeNewsletter: { ok: true; already: boolean; supabaseSaved: boolean };
   submitContactMessage: { ok: true };
@@ -2279,12 +2703,21 @@ export interface ApiResponses {
   adminDeleteReview: { ok: true };
   adminListInbox: { subscribers: Subscriber[]; messages: InboxMessage[] };
   listStories: { stories: Story[] };
-  adminListStories: { stories: Story[] };
+  recordStoryView: { ok: true };
+  adminListStories: { stories: AdminStory[] };
   adminUploadStoryMedia: { blobKey: string; mediaType: "image" | "video" };
-  adminSaveStory: { story: Story };
+  adminSaveStory: { story: AdminStory };
   adminDeleteStory: { ok: true };
   adminGetSettings: { settings: Record<string, string> };
   adminUpdateSettings: { ok: true };
+  adminNotificationStatus: {
+    recipientEmail: string;
+    functionDeployed: boolean;
+    resendConfigured: boolean;
+    last: { kind: string; status: string; detail: string; createdAt: string } | null;
+  };
+  adminSendTestNotification: { sent: boolean; message: string };
+  adminUploadHeroImage: { url: string; blobKey: string };
   seedCatalog: { seeded: boolean; products: number };
 }
 

@@ -64,7 +64,18 @@ export const SEED_SETTINGS: Record<string, string> = {
   delivery_fee: "250",
   free_delivery_above: "5000",
   contact_email: "care@yourjewelhouse.pk",
-  contact_phone: "+92 300 123 4567",
+  contact_phone: "",
+  hero_image_key: "hero",
+  hero_image_source: "library",
+  hero_image_url: "",
+  hero_visible: "true",
+  hero_eyebrow: "The New Collection",
+  hero_title_top: "Elegance in",
+  hero_title_accent: "Detail.",
+  hero_subtitle:
+    "Hand-finished artificial jewellery in warm champagne gold — necklaces, earrings, rings and sets designed to be worn, loved and kept. Delivered across Pakistan, payable on delivery.",
+  hero_caption_kicker: "As worn",
+  hero_caption: "The Layered Gold Edit",
 };
 
 export const SEED_COUPON = {
@@ -74,4 +85,5 @@ export const SEED_COUPON = {
   discountValue: 10,
   minSubtotal: 2000,
   isActive: true,
+  firstOrderOnly: true,
 };
