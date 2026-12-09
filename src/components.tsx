@@ -5,12 +5,17 @@ import { useState, type FormEvent, type ReactNode } from "react";
 import { useMutation, useQuery } from "@tanstack/react-query";
 import {
 AtSign,
+Check,
 ChevronRight,
+ClipboardCheck,
 Heart,
+Home,
 Menu,
+Package,
 Search,
 ShoppingBag,
 Star,
+Truck,
 User,
 X,
 } from "lucide-react";
@@ -21,6 +26,7 @@ import {
 effectivePrice,
 formatRs,
 useStore,
+type Order,
 type Product,
 } from "./context/store";
 
@@ -91,6 +97,187 @@ export function Eyebrow({ children }: { children: ReactNode }) {
     <p className="text-[11px] font-medium uppercase tracking-[0.28em] text-[#a98850]">
       {children}
     </p>
+  );
+}
+
+// ------------------------------------------------------------ order tracking
+
+/** Customer-facing label for an order status. */
+export function orderStatusLabel(status: string): string {
+  switch (status) {
+    case "placed":
+      return "Pending";
+    case "confirmed":
+      return "Confirmed";
+    case "processing":
+      return "Preparing";
+    case "shipped":
+      return "On the way";
+    case "delivered":
+      return "Delivered";
+    case "cancelled":
+      return "Cancelled";
+    case "returned":
+      return "Returned";
+    default:
+      return status;
+  }
+}
+
+function trackingDate(iso: string | null): string | null {
+  if (!iso) return null;
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return null;
+  return d.toLocaleDateString("en-PK", { day: "numeric", month: "short" });
+}
+
+function expectedDelivery(order: Order): { days: string; dates: string | null } | null {
+  if (order.etaMinDays == null || order.etaMaxDays == null) return null;
+  const days =
+    order.etaMinDays === order.etaMaxDays
+      ? `${order.etaMinDays} ${order.etaMinDays === 1 ? "day" : "days"}`
+      : `${order.etaMinDays}–${order.etaMaxDays} days`;
+  let dates: string | null = null;
+  if (order.dispatchedAt) {
+    const dispatched = new Date(order.dispatchedAt);
+    if (!Number.isNaN(dispatched.getTime())) {
+      const from = new Date(dispatched);
+      from.setDate(from.getDate() + order.etaMinDays);
+      const to = new Date(dispatched);
+      to.setDate(to.getDate() + order.etaMaxDays);
+      const fmt = (d: Date) =>
+        d.toLocaleDateString("en-PK", { day: "numeric", month: "short", year: "numeric" });
+      dates = order.etaMinDays === order.etaMaxDays ? fmt(from) : `${fmt(from)} – ${fmt(to)}`;
+    }
+  }
+  return { days, dates };
+}
+
+/**
+ * Customer order tracking: Pending → Confirmed → On the way → Delivered,
+ * with the dispatch date, the estimated delivery window the admin set at
+ * dispatch (e.g. 4–6 days) and any custom message from the store.
+ */
+export function OrderTracking({ order }: { order: Order }) {
+  const expected = expectedDelivery(order);
+  const stepIndex =
+    order.status === "placed"
+      ? 0
+      : order.status === "confirmed" || order.status === "processing"
+        ? 1
+        : order.status === "shipped"
+          ? 2
+          : order.status === "delivered"
+            ? 3
+            : -1;
+  const steps = [
+    { label: "Pending", icon: Package, date: trackingDate(order.createdAt) },
+    {
+      label: order.status === "processing" ? "Preparing" : "Confirmed",
+      icon: ClipboardCheck,
+      date: null as string | null,
+    },
+    { label: "On the way", icon: Truck, date: trackingDate(order.dispatchedAt) },
+    { label: "Delivered", icon: Home, date: trackingDate(order.deliveredAt) },
+  ];
+  const headline =
+    order.status === "placed"
+      ? "Pending — your order has been received. We will update here as soon as it is dispatched."
+      : order.status === "confirmed"
+        ? "Confirmed — your order is being prepared for dispatch."
+        : order.status === "processing"
+          ? "Preparing — your order is being packed for dispatch."
+          : order.status === "shipped"
+            ? expected
+              ? `On the way — your order is expected to reach you in ${expected.days}${expected.dates ? ` (${expected.dates})` : ""}.`
+              : "On the way — your order has been dispatched and is on its way to you."
+            : order.status === "delivered"
+              ? "Delivered — thank you for shopping with YOUR JEWEL HOUSE."
+              : order.status === "cancelled"
+                ? "This order was cancelled."
+                : order.status === "returned"
+                  ? "This order was returned."
+                  : `Status: ${orderStatusLabel(order.status)}`;
+
+  return (
+    <div className="mt-4 border border-[#f1ede5] bg-[#faf8f4] p-4">
+      <p className="flex items-start gap-2 text-sm font-light leading-relaxed text-[#5c554b]">
+        <Truck size={16} className="mt-0.5 shrink-0 text-[#a98850]" aria-hidden />
+        <span>{headline}</span>
+      </p>
+      {stepIndex >= 0 && (
+        <ol aria-label="Order progress" className="relative mt-5 grid grid-cols-4">
+          <span
+            aria-hidden
+            className="absolute left-[12.5%] right-[12.5%] top-4 h-0.5 bg-[#e8e2d8]"
+          />
+          <span
+            aria-hidden
+            className="absolute left-[12.5%] top-4 h-0.5 bg-[#c5a46d] transition-all"
+            style={{ width: `${(stepIndex / 3) * 75}%` }}
+          />
+          {steps.map((step, i) => {
+            const done = i < stepIndex;
+            const current = i === stepIndex;
+            return (
+              <li
+                key={step.label}
+                aria-current={current ? "step" : undefined}
+                className="relative flex flex-col items-center px-1 text-center"
+              >
+                <span
+                  className={`flex h-8 w-8 items-center justify-center rounded-full ring-1 ${
+                    done || current
+                      ? "bg-[var(--accent)] text-[var(--on-accent)] ring-[#c5a46d]"
+                      : "bg-white text-[#a89e8f] ring-[#e8e2d8]"
+                  }`}
+                >
+                  {done ? <Check size={15} aria-hidden /> : <step.icon size={15} aria-hidden />}
+                </span>
+                <span
+                  className={`mt-2 text-[10px] font-semibold uppercase tracking-[0.08em] sm:text-[11px] ${
+                    current ? "text-[#29251f]" : done ? "text-[#a98850]" : "text-[#a89e8f]"
+                  }`}
+                >
+                  {step.label}
+                </span>
+                {step.date && (
+                  <span className="mt-0.5 text-[10px] font-light text-[#81796e]">{step.date}</span>
+                )}
+              </li>
+            );
+          })}
+        </ol>
+      )}
+      {order.status === "shipped" && expected && (
+        <p className="mt-4 text-center text-[13px] font-light text-[#81796e]">
+          Estimated delivery:{" "}
+          <strong className="font-medium text-[#29251f]">{expected.days}</strong>
+          {expected.dates ? <> · {expected.dates}</> : null}
+          {order.dispatchedAt ? (
+            <>
+              {" "}
+              · Dispatched{" "}
+              {new Date(order.dispatchedAt).toLocaleDateString("en-PK", {
+                day: "numeric",
+                month: "short",
+                year: "numeric",
+              })}
+            </>
+          ) : null}
+        </p>
+      )}
+      {order.trackingMessage && (
+        <div className="mt-4 border border-[#e8e2d8] bg-white px-4 py-3">
+          <p className="text-[10px] font-semibold uppercase tracking-[0.18em] text-[#a98850]">
+            Message from YOUR JEWEL HOUSE
+          </p>
+          <p className="mt-1.5 whitespace-pre-line text-sm font-light leading-relaxed text-[#5c554b]">
+            {order.trackingMessage}
+          </p>
+        </div>
+      )}
+    </div>
   );
 }
 
@@ -206,7 +393,7 @@ export function ProductCard({ product }: { product: Product }) {
           }
           aria-pressed={inWishlist}
           onClick={() => toggleWishlist(product)}
-          className="absolute right-3 top-3 flex h-9 w-9 items-center justify-center rounded-full bg-white/90 shadow-sm transition hover:bg-white"
+          className="absolute right-3 top-3 flex h-11 w-11 items-center justify-center rounded-full bg-white/90 shadow-sm transition hover:bg-white"
         >
           <Heart
             size={17}
@@ -275,6 +462,7 @@ const NAV: Array<{ label: string; category?: string }> = [
   { label: "Earrings", category: "earrings" },
   { label: "Necklaces", category: "necklaces" },
   { label: "Rings", category: "rings" },
+  { label: "Bracelets", category: "bracelets" },
   { label: "Bangles", category: "bangles" },
   { label: "Sets", category: "jewellery-sets" },
   { label: "Anklets", category: "anklets" },
@@ -302,26 +490,30 @@ export function Header() {
   return (
     <header className="sticky top-0 z-40">
       <div className="bg-[#29251f] px-4 py-2 text-center">
-        <p className="text-[11px] font-light uppercase tracking-[0.22em] text-[#e8e2d8]">
+        <p className="text-[10px] font-light uppercase tracking-[0.14em] text-[#e8e2d8] sm:text-[11px] sm:tracking-[0.22em]">
           {settings["announcement"] ??
             "Complimentary delivery across Pakistan on orders over Rs. 5,000"}
         </p>
       </div>
-      <div className="border-b border-[#e8e2d8] bg-[#faf8f4]/95 pt-safe backdrop-blur">
-        <div className="mx-auto flex max-w-7xl items-center justify-between gap-2 px-4 py-3 sm:px-6">
+      <div className="relative z-[60] border-b border-[#e8e2d8] bg-[#faf8f4]/95 pt-safe backdrop-blur">
+        <div className="mx-auto flex max-w-7xl items-center justify-between gap-1 px-3 py-3 sm:gap-2 sm:px-6">
           <div className="flex items-center gap-1 sm:gap-2">
             <button
               type="button"
-              aria-label="Open menu"
-              onClick={() => setMenuOpen(true)}
+              aria-label={menuOpen ? "Close menu" : "Open menu"}
+              aria-expanded={menuOpen}
+              onClick={() => setMenuOpen((v) => !v)}
               className="flex h-10 w-10 items-center justify-center lg:hidden"
             >
-              <Menu size={21} />
+              {menuOpen ? <X size={21} /> : <Menu size={21} />}
             </button>
             <button
               type="button"
               aria-label="Search the collection"
-              onClick={() => setSearchOpen((v) => !v)}
+              onClick={() => {
+                setMenuOpen(false);
+                setSearchOpen((v) => !v);
+              }}
               className="flex h-10 w-10 items-center justify-center"
             >
               <Search size={19} />
@@ -330,14 +522,17 @@ export function Header() {
 
           <button
             type="button"
-            onClick={() => navigate({ name: "home" })}
-            className="cursor-pointer text-center"
+            onClick={() => {
+              setMenuOpen(false);
+              navigate({ name: "home" });
+            }}
+            className="min-w-0 cursor-pointer px-1 text-center"
             aria-label="YOUR JEWEL HOUSE — home"
           >
-            <span className="font-display block text-[21px] font-semibold uppercase leading-none tracking-[0.18em] sm:text-2xl">
+            <span className="font-display block whitespace-nowrap text-[13px] font-semibold uppercase leading-none tracking-[0.06em] min-[360px]:text-[15px] min-[360px]:tracking-[0.1em] min-[420px]:text-[19px] min-[420px]:tracking-[0.16em] sm:text-2xl sm:tracking-[0.18em]">
               <BrandName name={settings["store_name"] ?? "YOUR JEWEL HOUSE"} />
             </span>
-            <span className="mt-1 block text-[9px] uppercase tracking-[0.42em] text-[#a98850]">
+            <span className="mt-1 hidden whitespace-nowrap text-[9px] uppercase tracking-[0.42em] text-[#a98850] min-[520px]:block">
               Fine Artificial Jewellery
             </span>
           </button>
@@ -346,9 +541,10 @@ export function Header() {
             <button
               type="button"
               aria-label={isSignedIn ? `Account of ${customer?.fullName ?? ""}` : "Sign in"}
-              onClick={() =>
-                navigate(isSignedIn ? { name: "account" } : { name: "login" })
-              }
+              onClick={() => {
+                setMenuOpen(false);
+                navigate(isSignedIn ? { name: "account" } : { name: "login" });
+              }}
               className="flex h-10 w-10 items-center justify-center"
             >
               <User size={19} />
@@ -356,8 +552,11 @@ export function Header() {
             <button
               type="button"
               aria-label={`Wishlist, ${wishlistIds.length} items`}
-              onClick={() => navigate({ name: "wishlist" })}
-              className="relative flex h-10 w-10 items-center justify-center"
+              onClick={() => {
+                setMenuOpen(false);
+                navigate({ name: "wishlist" });
+              }}
+              className="relative hidden h-10 w-10 items-center justify-center min-[520px]:flex"
             >
               <Heart size={19} />
               {wishlistIds.length > 0 && (
@@ -369,7 +568,10 @@ export function Header() {
             <button
               type="button"
               aria-label={`Shopping bag, ${cartCount} items`}
-              onClick={() => navigate({ name: "cart" })}
+              onClick={() => {
+                setMenuOpen(false);
+                navigate({ name: "cart" });
+              }}
               className="relative flex h-10 w-10 items-center justify-center"
             >
               <ShoppingBag size={19} />
@@ -416,7 +618,7 @@ export function Header() {
                 value={query}
                 onChange={(e) => setQuery(e.target.value)}
                 placeholder="Search earrings, necklaces, sets…"
-                className="h-11 flex-1 border border-[#e8e2d8] bg-white px-4 text-sm outline-none placeholder:text-[#81796e] focus:border-[#c5a46d]"
+                className="h-11 min-w-0 flex-1 border border-[#e8e2d8] bg-white px-4 text-sm outline-none placeholder:text-[#81796e] focus:border-[#c5a46d]"
               />
               <button
                 type="submit"
@@ -435,7 +637,7 @@ export function Header() {
             className="absolute inset-0 bg-[#29251f]/40"
             onClick={() => setMenuOpen(false)}
           />
-          <div className="absolute inset-y-0 left-0 flex w-[84%] max-w-xs flex-col bg-[#faf8f4] shadow-xl">
+          <div className="absolute inset-y-0 left-0 flex w-[84%] max-w-xs flex-col overflow-y-auto bg-[#faf8f4] pt-44 shadow-xl">
             <div className="flex items-center justify-between border-b border-[#e8e2d8] px-5 py-4 pt-safe">
               <span className="font-display text-lg font-semibold uppercase tracking-[0.16em]">
                 Menu
@@ -450,6 +652,17 @@ export function Header() {
               </button>
             </div>
             <nav aria-label="Mobile" className="flex flex-col px-5 py-4">
+              <button
+                type="button"
+                onClick={() => {
+                  setMenuOpen(false);
+                  navigate({ name: "home" });
+                }}
+                className="flex items-center justify-between border-b border-[#f1ede5] py-3.5 text-left text-sm uppercase tracking-[0.18em]"
+              >
+                Home
+                <ChevronRight size={15} className="text-[#c5a46d]" />
+              </button>
               {NAV.map((item) => (
                 <button
                   key={item.label}
@@ -473,6 +686,17 @@ export function Header() {
                 className="flex items-center justify-between border-b border-[#f1ede5] py-3.5 text-left text-sm uppercase tracking-[0.18em]"
               >
                 {isSignedIn ? "My Account" : "Sign In"}
+                <ChevronRight size={15} className="text-[#c5a46d]" />
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setMenuOpen(false);
+                  navigate({ name: "wishlist" });
+                }}
+                className="flex items-center justify-between border-b border-[#f1ede5] py-3.5 text-left text-sm uppercase tracking-[0.18em]"
+              >
+                Wishlist
                 <ChevronRight size={15} className="text-[#c5a46d]" />
               </button>
               <button
@@ -547,8 +771,8 @@ export function NewsletterForm({ tone = "light" }: { tone?: "light" | "dark" }) 
         placeholder="Your email address"
         className={
           tone === "dark"
-            ? "h-12 flex-1 border border-[#4a443b] bg-transparent px-4 text-sm text-[#faf8f4] outline-none placeholder:text-[#81796e] focus:border-[#c5a46d]"
-            : "h-12 flex-1 border border-[#e8e2d8] bg-white px-4 text-sm outline-none placeholder:text-[#81796e] focus:border-[#c5a46d]"
+            ? "h-12 min-w-0 flex-1 border border-[#4a443b] bg-transparent px-4 text-sm text-[#faf8f4] outline-none placeholder:text-[#81796e] focus:border-[#c5a46d]"
+            : "h-12 min-w-0 flex-1 border border-[#e8e2d8] bg-white px-4 text-sm outline-none placeholder:text-[#81796e] focus:border-[#c5a46d]"
         }
       />
       <button
@@ -576,6 +800,16 @@ export function Footer() {
   });
   const settings = storefront.data?.settings ?? {};
   const categories = storefront.data?.categories ?? [];
+  const coupons = useQuery({
+    queryKey: ["active-coupons"],
+    queryFn: () => api.listActiveCoupons({}),
+  });
+  const offer = coupons.data?.coupons[0];
+  const phone =
+    settings["contact_phone"] &&
+    settings["contact_phone"] !== "+92 300 123 4567"
+      ? settings["contact_phone"]
+      : "";
 
   const linkCls =
     "block py-1.5 text-left text-sm font-light text-[#cbbfa9] transition hover:text-white";
@@ -599,7 +833,7 @@ export function Footer() {
               target="_blank"
               rel="noreferrer"
               aria-label="YOUR JEWEL HOUSE on Instagram"
-              className="flex h-10 w-10 items-center justify-center border border-[#4a443b] transition hover:border-[#c5a46d]"
+              className="flex h-11 w-11 items-center justify-center border border-[#4a443b] transition hover:border-[#c5a46d]"
             >
               <AtSign size={17} />
             </a>
@@ -631,10 +865,7 @@ export function Footer() {
             <button type="button" className={linkCls} onClick={() => navigate({ name: "info", page: "shipping" })}>Shipping Policy</button>
             <button type="button" className={linkCls} onClick={() => navigate({ name: "info", page: "returns" })}>Return &amp; Exchange</button>
             <button type="button" className={linkCls} onClick={() => navigate({ name: "info", page: "contact" })}>Contact Us</button>
-            <button type="button" className={linkCls} onClick={() => navigate({ name: "account" })}>Track My Order</button>
-            <button type="button" className={linkCls} onClick={() => navigate({ name: "supabase" })}>Supabase Setup</button>
-            <button type="button" className={linkCls} onClick={() => navigate({ name: "deploy" })}>GitHub &amp; Vercel Deploy</button>
-            <button type="button" className={linkCls} onClick={() => navigate({ name: "admin-login" })}>Admin Panel</button>
+            <button type="button" className={linkCls} onClick={() => navigate({ name: "track" })}>Track My Order</button>
           </div>
         </nav>
         <div>
@@ -642,26 +873,39 @@ export function Footer() {
             The Inner Circle
           </p>
           <p className="mt-3 text-sm font-light leading-relaxed text-[#cbbfa9]">
-            New collections, private previews and 10% off your first order with
-            code <span className="text-white">WELCOME10</span>.
+            New collections and private previews
+            {offer ? (
+              <>
+                {" "}— plus{" "}
+                {offer.description
+                  ? offer.description.charAt(0).toLowerCase() + offer.description.slice(1)
+                  : "a subscriber offer"}{" "}
+                with code{" "}<span className="text-white">{offer.code}</span>
+              </>
+            ) : null}
+            .
           </p>
           <div className="mt-4">
             <NewsletterForm tone="dark" />
           </div>
           <p className="mt-5 text-sm font-light text-[#cbbfa9]">
             {settings["contact_email"] ?? "care@yourjewelhouse.pk"}
-            <br />
-            {settings["contact_phone"] ?? ""}
+            {phone ? (
+              <>
+                <br />
+                {phone}
+              </>
+            ) : null}
           </p>
         </div>
       </div>
       <div className="border-t border-[#4a443b]">
         <div className="mx-auto flex max-w-7xl flex-wrap items-center justify-between gap-3 px-4 py-5 text-xs font-light text-[#81796e] sm:px-6">
           <p>
-            © {new Date().getFullYear()} {settings["store_name"] ?? "YOUR JEWEL HOUSE"}.
+            ©{" "}{new Date().getFullYear()}{" "}{settings["store_name"] ?? "YOUR JEWEL HOUSE"}.
             All prices in PKR (Rs.).
           </p>
-          <div className="flex gap-5">
+          <div className="flex flex-wrap gap-x-5 gap-y-2">
             <button type="button" className="transition hover:text-white" onClick={() => navigate({ name: "info", page: "privacy" })}>Privacy Policy</button>
             <button type="button" className="transition hover:text-white" onClick={() => navigate({ name: "info", page: "terms" })}>Terms &amp; Conditions</button>
             <button type="button" className="transition hover:text-white" onClick={() => navigate({ name: "info", page: "about" })}>About Us</button>

@@ -13,7 +13,7 @@ import { Footer, Header } from "./components";
 import { StoreProvider, useStore, type AdminSection, type Route } from "./context/store";
 import { HomePage } from "./pages/Home";
 import { ProductPage, ShopPage } from "./pages/Shop";
-import { CartPage, CheckoutPage, ConfirmationPage, WishlistPage } from "./pages/Commerce";
+import { CartPage, CheckoutPage, ConfirmationPage, TrackOrderPage, WishlistPage } from "./pages/Commerce";
 import {
   AccountPage,
   ForgotPage,
@@ -28,6 +28,8 @@ import { AdminLoginPage, AdminShell } from "./pages/Admin";
 
 const ADMIN_SECTIONS: AdminSection[] = [
   "overview",
+  "homepage",
+  "stories",
   "products",
   "categories",
   "orders",
@@ -64,6 +66,8 @@ export function routeToPath(route: Route): string {
       return `/order-confirmation/${route.orderNumber}`;
     case "account":
       return "/account";
+    case "track":
+      return "/track-order";
     case "supabase":
       return "/supabase-setup";
     case "deploy":
@@ -109,6 +113,8 @@ export function pathToRoute(pathname: string, search: string): Route {
       return tail ? { name: "confirmation", orderNumber: tail } : { name: "home" };
     case "account":
       return { name: "account" };
+    case "track-order":
+      return { name: "track" };
     case "supabase-setup":
       return { name: "supabase" };
     case "deploy":
@@ -218,7 +224,7 @@ function Shell() {
     );
   }
   return (
-    <div className="flex min-h-screen flex-col bg-[#faf8f4] text-[#29251f]">
+    <div className="premium-light-background flex min-h-screen flex-col text-[#29251f]">
       <Header />
       <div className="flex-1">
         {route.name === "home" && <HomePage />}
@@ -237,6 +243,7 @@ function Shell() {
           <ConfirmationPage orderNumber={route.orderNumber} />
         )}
         {route.name === "account" && <AccountPage />}
+        {route.name === "track" && <TrackOrderPage />}
         {route.name === "supabase" && <SupabasePage />}
         {route.name === "deploy" && <DeployPage />}
         {route.name === "login" && <LoginPage next={route.next} />}

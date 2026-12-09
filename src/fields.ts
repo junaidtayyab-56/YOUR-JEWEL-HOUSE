@@ -30,7 +30,9 @@ export const FIELDS = {
     postalCode: optionalText(12),
     instructions: optionalText(300),
   },
-  validateCoupon: { code: text(40) },
+  // Coupon code is optional: an empty coupon box must never block checkout.
+  validateCoupon: { code: optionalText(40) },
+  trackOrder: { orderNumber: text(40), contact: text(120) },
   login: { email: text(120), password: text(200) },
   register: {
     fullName: text(80),
@@ -80,10 +82,21 @@ export const FIELDS = {
   },
   adminListProducts: { search: optionalText(120) },
   adminListOrders: { search: optionalText(120) },
+  adminUpdateOrderStatus: {
+    etaMinDays: num(1, 60, false),
+    etaMaxDays: num(1, 60, false),
+    trackingMessage: optionalText(500),
+  },
   adminListCustomers: { search: optionalText(120) },
   adminSaveCategory: {
     name: text(80),
     description: optionalText(500),
+    sortOrder: num(0, 1000, false),
+  },
+  adminSaveStory: {
+    title: text(120),
+    caption: optionalText(500),
+    mediaUrl: optionalText(1000),
     sortOrder: num(0, 1000, false),
   },
   adminSaveCoupon: {
@@ -91,5 +104,6 @@ export const FIELDS = {
     description: optionalText(200),
     discountValue: num(0, 10_000_000),
     minSubtotal: num(0, 10_000_000, false),
+    usageLimit: num(1, 1_000_000, false),
   },
 };

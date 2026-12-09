@@ -42,6 +42,7 @@
   --dim: #81796e;
   --border: #e8e2d8;
   --accent: #c5a46d;
+  --on-accent: #29251f;
   --radius: 2px;
   --space-surface: var(--surface);
   --space-surface-alt: #f1ede5;
@@ -60,6 +61,7 @@
     --dim: #81796e;
     --border: #e8e2d8;
     --accent: #c5a46d;
+    --on-accent: #29251f;
   }
 }
 
@@ -67,11 +69,47 @@
   button, [role="button"], select, summary, input:not([type="checkbox"], [type="radio"]) {
     min-height: 2.25rem;
   }
+  /* Comfortable touch targets on phones and tablets. */
+  @media (pointer: coarse) {
+    button, [role="button"], select, summary {
+      min-height: 2.75rem;
+    }
+  }
+  html {
+    overflow-x: clip;
+    -webkit-text-size-adjust: 100%;
+    text-size-adjust: 100%;
+  }
   body {
     font-family: var(--font-sans);
     background: var(--bg);
     color: var(--text);
+    overflow-x: clip;
     -webkit-font-smoothing: antialiased;
+  }
+  /* Long emails, order numbers and URLs wrap instead of pushing the
+     page wider than the screen. */
+  p, li, dd, dt, td, th, label, span {
+    overflow-wrap: break-word;
+  }
+  img, video {
+    max-width: 100%;
+  }
+  /* Grid items may shrink below their content size, so a wide form or
+     long word inside a column can never push the page sideways. */
+  .grid > * {
+    min-width: 0;
+  }
+}
+
+/*
+ * Responsive form text: below 640px every field renders at 16px so
+ * iOS Safari does not auto-zoom the page when a field is focused.
+ * Unlayered on purpose — it must win over the text-sm utilities.
+ */
+@media (max-width: 40rem) {
+  input, select, textarea {
+    font-size: 16px;
   }
 }
 
@@ -86,7 +124,88 @@
     from { opacity: 0; transform: translateY(6px); }
     to { opacity: 1; transform: none; }
   }
+
+  /*
+   * Premium storefront background — light colours only.
+   * The animation lives exclusively in these two background layers:
+   * a slow champagne-silk light drift and a faint gold-dust shimmer
+   * over the existing ivory. Foreground content is not animated.
+   */
+  .premium-light-background {
+    position: relative;
+    isolation: isolate;
+    background:
+      radial-gradient(42rem 28rem at 12% 4%, rgba(255, 255, 255, 0.96), rgba(255, 255, 255, 0) 62%),
+      radial-gradient(38rem 26rem at 88% 12%, rgba(243, 226, 194, 0.62), rgba(243, 226, 194, 0) 64%),
+      radial-gradient(44rem 30rem at 50% 72%, rgba(248, 235, 214, 0.48), rgba(248, 235, 214, 0) 66%),
+      linear-gradient(180deg, #fdfaf4 0%, #faf8f4 38%, #f8f2e8 100%);
+  }
+  .premium-light-background::before,
+  .premium-light-background::after {
+    content: "";
+    position: fixed;
+    z-index: -1;
+    pointer-events: none;
+  }
+  .premium-light-background::before {
+    inset: -18vmax;
+    background:
+      linear-gradient(
+        115deg,
+        rgba(255, 255, 255, 0) 30%,
+        rgba(255, 248, 232, 0.72) 46%,
+        rgba(234, 214, 178, 0.4) 52%,
+        rgba(255, 255, 255, 0) 67%
+      ),
+      repeating-linear-gradient(
+        115deg,
+        rgba(255, 255, 255, 0.2) 0 1px,
+        rgba(255, 255, 255, 0) 1px 19px
+      ),
+      radial-gradient(34rem 24rem at 24% 28%, rgba(255, 255, 255, 0.78), rgba(255, 255, 255, 0) 68%),
+      radial-gradient(30rem 22rem at 78% 64%, rgba(240, 222, 190, 0.5), rgba(240, 222, 190, 0) 68%);
+    opacity: 0.62;
+    animation: yjh-light-drift 18s ease-in-out infinite alternate;
+    will-change: transform, opacity;
+  }
+  .premium-light-background::after {
+    inset: -12vmax;
+    background-image:
+      radial-gradient(circle, rgba(197, 164, 109, 0.34) 0 1px, rgba(197, 164, 109, 0) 1.8px),
+      radial-gradient(circle, rgba(255, 255, 255, 0.94) 0 1px, rgba(255, 255, 255, 0) 1.9px),
+      radial-gradient(circle, rgba(226, 204, 164, 0.3) 0 1.2px, rgba(226, 204, 164, 0) 2.1px);
+    background-position: 18px 34px, 96px 128px, 172px 62px;
+    background-size: 173px 211px, 241px 197px, 317px 269px;
+    opacity: 0.4;
+    animation: yjh-gold-dust 26s ease-in-out infinite alternate;
+    will-change: transform, opacity;
+  }
+  @keyframes yjh-light-drift {
+    from {
+      opacity: 0.52;
+      transform: translate3d(-3.5%, -1.5%, 0) scale(1.02);
+    }
+    to {
+      opacity: 0.82;
+      transform: translate3d(3.5%, 2%, 0) scale(1.06);
+    }
+  }
+  @keyframes yjh-gold-dust {
+    from {
+      opacity: 0.26;
+      transform: translate3d(0, 0, 0);
+    }
+    to {
+      opacity: 0.42;
+      transform: translate3d(-26px, 18px, 0);
+    }
+  }
+
   @media (prefers-reduced-motion: reduce) {
-    .fade-in { animation: none; }
+    .fade-in,
+    .premium-light-background::before,
+    .premium-light-background::after {
+      animation: none;
+    }
   }
 }
