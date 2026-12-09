@@ -117,9 +117,23 @@ create table if not exists public.orders (
   payment_method text not null default 'cod' check (payment_method in ('cod', 'online')),
   payment_status text not null default 'pay_on_delivery',
   status text not null default 'placed',
+  -- Order tracking shown to the customer in My Orders: when the admin
+  -- dispatches the order they set an estimated delivery window in days
+  -- (e.g. 4–6, customisable) and may write a custom message.
+  dispatched_at timestamptz,
+  delivered_at timestamptz,
+  eta_min_days integer check (eta_min_days is null or eta_min_days between 1 and 60),
+  eta_max_days integer check (eta_max_days is null or eta_max_days between 1 and 60),
+  tracking_message text not null default '',
   created_at timestamptz not null default now(),
   updated_at timestamptz not null default now()
 );
+-- Order-tracking columns for projects whose orders table already exists.
+alter table public.orders add column if not exists dispatched_at timestamptz;
+alter table public.orders add column if not exists delivered_at timestamptz;
+alter table public.orders add column if not exists eta_min_days integer;
+alter table public.orders add column if not exists eta_max_days integer;
+alter table public.orders add column if not exists tracking_message text not null default '';
 create index if not exists orders_customer_idx on public.orders (customer_id);
 create index if not exists orders_created_idx on public.orders (created_at desc);
 
@@ -157,9 +171,16 @@ create table if not exists public.coupons (
   discount_value numeric not null,
   min_subtotal integer not null default 0,
   is_active boolean not null default true,
+  expires_at timestamptz,
+  first_order_only boolean not null default false,
+  usage_limit integer check (usage_limit is null or usage_limit > 0),
   created_at timestamptz not null default now(),
   updated_at timestamptz not null default now()
 );
+-- Coupon rule columns for projects whose coupons table already exists.
+alter table public.coupons add column if not exists expires_at timestamptz;
+alter table public.coupons add column if not exists first_order_only boolean not null default false;
+alter table public.coupons add column if not exists usage_limit integer;
 
 -- ---------------------------------------------------------- newsletter
 create table if not exists public.newsletter_subscribers (
@@ -191,6 +212,50 @@ create table if not exists public.stories (
   sort_order integer not null default 0,
   created_at timestamptz not null default now(),
   updated_at timestamptz not null default now()
+);
+
+-- Story view counts, kept in their own table so the count is never
+-- exposed with the public stories read: only an admin can read it
+-- (RLS below), and customers only increment it through the narrow
+-- record_story_view function. Deleting a story deletes its count.
+create table if not exists public.story_views (
+  story_id uuid primary key references public.stories (id) on delete cascade,
+  view_count bigint not null default 0 check (view_count >= 0),
+  updated_at timestamptz not null default now()
+);
+
+-- ---------------------------------------------------------- contact messages
+-- Messages from the storefront Contact page (Admin -> Inbox). Anyone may
+-- send one; only an admin may read or delete them (RLS below). Every new
+-- message also emails the admin through the notify-admin Edge Function
+-- (trigger at the end of this file).
+create table if not exists public.contact_messages (
+  id uuid primary key default gen_random_uuid(),
+  name text not null,
+  email text not null,
+  subject text not null default '',
+  message text not null,
+  created_at timestamptz not null default now()
+);
+
+-- ---------------------------------------------------------- email notifications
+-- One row per notification email attempted by the notify-admin Edge
+-- Function (new order / new contact message / admin test). The unique
+-- (kind, ref_key) pair is what stops the same order or message from
+-- being emailed twice. Only an admin may read the log (RLS below); the
+-- function writes it with the service role. The Resend API key is an
+-- Edge Function secret (RESEND_API_KEY) — it is never stored here or
+-- anywhere in this SQL.
+create table if not exists public.email_notifications (
+  id uuid primary key default gen_random_uuid(),
+  kind text not null check (kind in ('order', 'message', 'test')),
+  ref_key text not null,
+  recipient text not null default '',
+  status text not null default 'pending' check (status in ('pending', 'sent', 'failed')),
+  detail text not null default '',
+  created_at timestamptz not null default now(),
+  updated_at timestamptz not null default now(),
+  unique (kind, ref_key)
 );
 
 -- ---------------------------------------------------------- updated_at trigger
@@ -416,6 +481,55 @@ drop policy if exists stories_admin_write on public.stories;
 create policy stories_admin_write on public.stories
   for all using (public.is_admin()) with check (public.is_admin());
 
+-- story_views: admin read only — the count never reaches the store.
+-- There is deliberately no public insert/update policy; the
+-- record_story_view function below is the only way to add a view.
+alter table public.story_views enable row level security;
+drop policy if exists story_views_admin_read on public.story_views;
+create policy story_views_admin_read on public.story_views
+  for select using (public.is_admin());
+
+-- contact_messages: anyone may send, only an admin may read/delete
+alter table public.contact_messages enable row level security;
+drop policy if exists contact_messages_insert_public on public.contact_messages;
+create policy contact_messages_insert_public on public.contact_messages
+  for insert with check (true);
+drop policy if exists contact_messages_admin_read on public.contact_messages;
+create policy contact_messages_admin_read on public.contact_messages
+  for select using (public.is_admin());
+drop policy if exists contact_messages_admin_delete on public.contact_messages;
+create policy contact_messages_admin_delete on public.contact_messages
+  for delete using (public.is_admin());
+
+-- email_notifications: admin-only read; the notify-admin Edge Function
+-- writes with the service role, so there is no public write policy.
+alter table public.email_notifications enable row level security;
+drop policy if exists email_notifications_admin_read on public.email_notifications;
+create policy email_notifications_admin_read on public.email_notifications
+  for select using (public.is_admin());
+
+-- Adds one view to a published story. SECURITY DEFINER so a guest
+-- customer can record a view without any write access to the tables;
+-- it can only ever increment the count of a live story by one.
+create or replace function public.record_story_view(p_story_id uuid)
+returns void
+language plpgsql
+security definer
+set search_path = public
+as $$
+begin
+  insert into public.story_views (story_id, view_count, updated_at)
+  select s.id, 1, now()
+  from public.stories s
+  where s.id = p_story_id and s.is_published
+  on conflict (story_id) do update
+    set view_count = public.story_views.view_count + 1,
+        updated_at = now();
+end;
+$$;
+revoke all on function public.record_story_view(uuid) from public;
+grant execute on function public.record_story_view(uuid) to anon, authenticated;
+
 -- ============================================================
 -- STORAGE — public image buckets, admin-only writes
 -- ============================================================
@@ -455,8 +569,10 @@ insert into public.site_settings (key, value) values
   ('delivery_fee', '250'),
   ('free_delivery_above', '5000'),
   ('contact_email', 'care@yourjewelhouse.pk'),
-  ('contact_phone', '+92 300 123 4567'),
+  ('contact_phone', ''),
   ('hero_image_key', 'hero'),
+  ('hero_image_source', 'library'),
+  ('hero_image_url', ''),
   ('hero_visible', 'true'),
   ('hero_eyebrow', 'The New Collection'),
   ('hero_title_top', 'Elegance in'),
@@ -466,8 +582,18 @@ insert into public.site_settings (key, value) values
   ('hero_caption', 'The Layered Gold Edit')
 on conflict (key) do nothing;
 
-insert into public.coupons (code, description, discount_type, discount_value, min_subtotal, is_active)
-values ('WELCOME10', '10% off your first order over Rs. 2,000', 'percent', 10, 2000, true)
+-- Clear only the old placeholder phone number. A real number entered
+-- by the owner in Admin -> Settings is never touched by re-running this.
+update public.site_settings
+   set value = ''
+ where key = 'contact_phone'
+   and value = '+92 300 123 4567';
+
+-- The advertised launch coupon. If it was deleted, re-running this SQL
+-- restores it; an existing row (including one the admin switched off)
+-- is left exactly as the admin set it.
+insert into public.coupons (code, description, discount_type, discount_value, min_subtotal, is_active, first_order_only)
+values ('WELCOME10', '10% off your first order over Rs. 2,000', 'percent', 10, 2000, true, true)
 on conflict (code) do nothing;
 
 -- ============================================================
@@ -606,6 +732,119 @@ $$;
 revoke all on function public.release_stock(text, integer) from public;
 grant execute on function public.release_stock(text, integer) to anon, authenticated;
 
+-- ------------------------------------------------- coupon validation
+-- One shared rule set for coupon checks at the bag/checkout and inside
+-- place_order: active, not expired, usage limit, first-order-only and
+-- minimum subtotal. The discount is always computed here from the
+-- coupons table — a client-supplied discount is never trusted.
+create or replace function public.coupon_discount_amount(
+  p_code text,
+  p_subtotal integer,
+  p_customer_id uuid,
+  p_email text
+)
+returns integer
+language plpgsql
+security definer
+set search_path = public
+as $$
+declare
+  v_coupon public.coupons%rowtype;
+  v_used integer;
+begin
+  select * into v_coupon
+    from public.coupons
+   where code = upper(trim(coalesce(p_code, '')))
+   for update;
+  if not found or not v_coupon.is_active then
+    raise exception 'COUPON_INVALID';
+  end if;
+  if v_coupon.expires_at is not null and v_coupon.expires_at <= now() then
+    raise exception 'COUPON_EXPIRED';
+  end if;
+  if v_coupon.usage_limit is not null and v_coupon.usage_limit > 0 then
+    select count(*) into v_used
+      from public.orders
+     where coupon_code = v_coupon.code and status <> 'cancelled';
+    if v_used >= v_coupon.usage_limit then
+      raise exception 'COUPON_FULLY_USED';
+    end if;
+  end if;
+  if v_coupon.first_order_only and exists (
+    select 1 from public.orders
+     where status <> 'cancelled'
+       and (
+         (p_customer_id is not null and customer_id = p_customer_id)
+         or (coalesce(trim(p_email), '') <> '' and lower(email) = lower(trim(p_email)))
+       )
+  ) then
+    raise exception 'COUPON_FIRST_ORDER_ONLY';
+  end if;
+  if coalesce(p_subtotal, 0) < v_coupon.min_subtotal then
+    raise exception 'COUPON_MIN_SUBTOTAL:%', v_coupon.min_subtotal;
+  end if;
+  if v_coupon.discount_type = 'percent' then
+    return floor(coalesce(p_subtotal, 0) * v_coupon.discount_value / 100)::integer;
+  end if;
+  return least(floor(v_coupon.discount_value)::integer, coalesce(p_subtotal, 0));
+end;
+$$;
+
+revoke all on function public.coupon_discount_amount(text, integer, uuid, text) from public;
+-- Not granted to anon/authenticated directly: validate_coupon and
+-- place_order (both SECURITY DEFINER) are the public entry points.
+
+create or replace function public.validate_coupon(
+  p_code text,
+  p_subtotal integer,
+  p_customer_id uuid,
+  p_email text
+)
+returns jsonb
+language plpgsql
+security definer
+set search_path = public
+as $$
+declare
+  v_coupon public.coupons%rowtype;
+  v_discount integer;
+begin
+  v_discount := public.coupon_discount_amount(p_code, p_subtotal, p_customer_id, p_email);
+  select * into v_coupon from public.coupons where code = upper(trim(coalesce(p_code, '')));
+  return jsonb_build_object(
+    'code', v_coupon.code,
+    'description', v_coupon.description,
+    'discount', v_discount
+  );
+end;
+$$;
+
+revoke all on function public.validate_coupon(text, integer, uuid, text) from public;
+grant execute on function public.validate_coupon(text, integer, uuid, text) to anon, authenticated;
+
+create or replace function public.list_active_coupons()
+returns jsonb
+language sql
+security definer
+set search_path = public
+as $$
+  select coalesce(jsonb_agg(to_jsonb(c) order by c.created_at), '[]'::jsonb)
+    from public.coupons c
+   where c.is_active
+     and (c.expires_at is null or c.expires_at > now())
+     and (
+       c.usage_limit is null
+       or c.usage_limit <= 0
+       or (
+         select count(*) from public.orders o
+          where o.coupon_code = c.code and o.status <> 'cancelled'
+       ) < c.usage_limit
+     );
+$$;
+
+revoke all on function public.list_active_coupons() from public;
+grant execute on function public.list_active_coupons() to anon, authenticated;
+
 -- --------------------------------------- atomic order placement
 -- place_order is the one safe way to place an order. In a SINGLE
 -- transaction it locks every ordered product row, verifies that
@@ -643,6 +882,10 @@ declare
   v_product public.products%rowtype;
   v_qty integer;
   v_subtotal integer := 0;
+  v_discount integer := 0;
+  v_delivery_fee integer := 0;
+  v_fee_setting integer;
+  v_free_above integer;
   v_order public.orders%rowtype;
   v_lines jsonb := '[]'::jsonb;
 begin
@@ -684,9 +927,25 @@ begin
     );
   end loop;
 
-  if coalesce(p_discount, 0) > v_subtotal then
-    raise exception 'INVALID_TOTALS';
+  -- Coupon is optional. With no code the discount is exactly zero;
+  -- with a code every rule (expiry, usage limit, first-order-only,
+  -- minimum subtotal) is enforced here and the amount is computed
+  -- from the coupons table, never taken from p_discount.
+  if coalesce(trim(p_coupon_code), '') <> '' then
+    v_discount := public.coupon_discount_amount(
+      p_coupon_code, v_subtotal, p_customer_id, p_email
+    );
   end if;
+
+  -- Delivery fee also comes from the store settings, not the client.
+  select nullif(value, '')::integer into v_fee_setting
+    from public.site_settings where key = 'delivery_fee';
+  select nullif(value, '')::integer into v_free_above
+    from public.site_settings where key = 'free_delivery_above';
+  v_delivery_fee := case
+    when v_subtotal - v_discount >= coalesce(v_free_above, 5000) then 0
+    else coalesce(v_fee_setting, 250)
+  end;
 
   -- Decrement every line while its row lock is held.
   for v_item in select value from jsonb_array_elements(v_lines)
@@ -707,9 +966,9 @@ begin
   ) values (
     p_order_number, p_customer_id, p_customer_name, p_email, p_phone,
     p_street, p_city, coalesce(p_postal_code, ''),
-    coalesce(p_instructions, ''), v_subtotal, coalesce(p_discount, 0),
-    nullif(coalesce(p_coupon_code, ''), ''), coalesce(p_delivery_fee, 0),
-    v_subtotal - coalesce(p_discount, 0) + coalesce(p_delivery_fee, 0),
+    coalesce(p_instructions, ''), v_subtotal, v_discount,
+    nullif(upper(trim(coalesce(p_coupon_code, ''))), ''), v_delivery_fee,
+    v_subtotal - v_discount + v_delivery_fee,
     'cod', 'pay_on_delivery', 'placed'
   )
   returning * into v_order;
@@ -730,6 +989,60 @@ $$;
 revoke all on function public.place_order(text, uuid, text, text, text, text, text, text, text, text, integer, integer, jsonb) from public;
 grant execute on function public.place_order(text, uuid, text, text, text, text, text, text, text, text, integer, integer, jsonb) to anon, authenticated;
 
+-- ------------------------------------------------- guest order tracking
+-- A guest can track an order with its order number plus the email or
+-- phone used at checkout — no account needed. Anything else returns
+-- null, so order details are never exposed by order number alone.
+create or replace function public.track_order(
+  p_order_number text,
+  p_contact text
+)
+returns jsonb
+language plpgsql
+security definer
+set search_path = public
+as $$
+declare
+  v_order public.orders%rowtype;
+  v_contact_digits text;
+  v_phone_digits text;
+  v_items jsonb;
+begin
+  select * into v_order
+    from public.orders
+   where order_number = upper(trim(coalesce(p_order_number, '')));
+  if not found then
+    return null;
+  end if;
+  v_contact_digits := regexp_replace(coalesce(p_contact, ''), '[^0-9]', '', 'g');
+  v_phone_digits := regexp_replace(coalesce(v_order.phone, ''), '[^0-9]', '', 'g');
+  if left(v_contact_digits, 2) = '92' then
+    v_contact_digits := '0' || substr(v_contact_digits, 3);
+  end if;
+  if left(v_phone_digits, 2) = '92' then
+    v_phone_digits := '0' || substr(v_phone_digits, 3);
+  end if;
+  if lower(trim(coalesce(p_contact, ''))) <> lower(trim(v_order.email))
+     and not (length(v_contact_digits) >= 7 and v_contact_digits = v_phone_digits) then
+    return null;
+  end if;
+  select coalesce(jsonb_agg(jsonb_build_object(
+           'product_id', oi.product_id,
+           'product_name', oi.product_name,
+           'image_key', oi.image_key,
+           'unit_price', oi.unit_price,
+           'quantity', oi.quantity
+         ) order by oi.created_at), '[]'::jsonb)
+    into v_items
+    from public.order_items oi
+   where oi.order_id = v_order.id;
+  return jsonb_build_object('order', to_jsonb(v_order), 'items', v_items);
+end;
+$$;
+
+revoke all on function public.track_order(text, text) from public;
+grant execute on function public.track_order(text, text) to anon, authenticated;
+
 -- Stock can never go below zero, whatever writes to the table.
 do $$
 begin
@@ -737,6 +1050,62 @@ begin
 exception when duplicate_object then null;
 end;
 $$;
+
+-- ---------------------------------------------------------- email notifications
+-- Whenever a new order or a new contact message is saved, email the
+-- admin (their Gmail) through the notify-admin Edge Function, which
+-- sends via Resend. The trigger only passes the kind + reference; the
+-- function re-reads the saved row, so the email always matches the
+-- database, and public.email_notifications stops duplicates. pg_net
+-- queues the HTTP call, so checkout/contact never wait for the email,
+-- and any failure here can never block an order or a message.
+-- One-time owner setup (see Admin -> Settings -> Email notifications):
+-- deploy supabase/functions/notify-admin with JWT verification off and
+-- add the RESEND_API_KEY secret (Sending access) in Edge Functions ->
+-- Secrets. The key never appears in this SQL or in the app code.
+create extension if not exists pg_net;
+
+create or replace function public.notify_admin_email()
+returns trigger
+language plpgsql
+security definer
+set search_path = public, net
+as $$
+declare
+  v_kind text;
+  v_ref text;
+begin
+  if tg_table_name = 'orders' then
+    v_kind := 'order';
+    v_ref := new.order_number;
+  else
+    v_kind := 'message';
+    v_ref := new.id::text;
+  end if;
+  begin
+    perform net.http_post(
+      url := 'https://ubwejecxsgcodjpbwcxd.supabase.co/functions/v1/notify-admin',
+      body := jsonb_build_object('kind', v_kind, 'ref', v_ref),
+      headers := '{"Content-Type": "application/json"}'::jsonb,
+      timeout_milliseconds := 10000
+    );
+  exception when others then
+    -- Notifications must never break checkout or the contact form.
+    null;
+  end;
+  return new;
+end;
+$$;
+
+drop trigger if exists orders_notify_admin_email on public.orders;
+create trigger orders_notify_admin_email
+  after insert on public.orders
+  for each row execute function public.notify_admin_email();
+
+drop trigger if exists contact_messages_notify_admin_email on public.contact_messages;
+create trigger contact_messages_notify_admin_email
+  after insert on public.contact_messages
+  for each row execute function public.notify_admin_email();
 
 -- Refresh the PostgREST schema cache so the API sees the new tables.
 notify pgrst, 'reload schema';
