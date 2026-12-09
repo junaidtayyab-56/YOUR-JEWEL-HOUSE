@@ -18,6 +18,22 @@ Storage) with Row Level Security is the backend.
   coming soon until a provider is connected), Order Confirmation,
   Customer Account (profile, orders, addresses, change password),
   About / Contact / FAQs / Shipping / Returns / Privacy / Terms.
+- **Automatic Stock Management** — quantity is capped at available
+  stock everywhere (product cards, product pages, cart, checkout):
+  the + button disables at the limit, stock 0 shows "Out of Stock"
+  with Add to Bag / Buy Now disabled, cart/checkout warn and block
+  when stock changed, and `placeOrder` re-reads stock from Supabase
+  and deducts via the `decrement_stock` SECURITY DEFINER function.
+- **Brand name colours** — the storefront header wordmark colours
+  YOUR #C19A55, JEWEL #702F43, HOUSE #392D29 (typography unchanged).
+- **Stories (no expiry)** — Instagram-style stories on the homepage
+  (circular thumbnails, full-screen viewer, progress, auto-advance,
+  product/collection links) managed in Admin → Stories with image /
+  video uploads to the `story-media` bucket. Stories NEVER expire
+  automatically — they stay live until the admin hides or deletes
+  them. Requires the `stories` table + `story-media` bucket from
+  `supabase/setup.sql` (re-run the updated SQL once if your project
+  predates Stories).
 - **Admin Panel** — dedicated admin login at `/admin/login`,
   role-based access via `profiles.is_admin` enforced by Supabase RLS
   (no public admin registration, no self-promotion), Overview
@@ -25,7 +41,7 @@ Storage) with Row Level Security is the backend.
   low stock, 14-day revenue chart, orders by status, category
   performance, best sellers), Products, Categories, Orders, Customers,
   Coupons, Reviews moderation, Inbox, Store Settings.
-- **Supabase backend** — 13 tables (+ `contact_messages`), RLS
+- **Supabase backend** — 14 tables (+ `contact_messages`), RLS
   policies, storage buckets, and the seed catalogue (7 categories,
   16 products, WELCOME10 coupon) in `supabase/setup.sql`.
 
@@ -44,6 +60,9 @@ vercel.json                 Vercel: Vite framework, dist output, SPA rewrites
 .env.example                Copy to .env.local (placeholders only)
 public/favicon.svg
 supabase/setup.sql          One-time schema + RLS + buckets + seed
+supabase/config.toml        notify-admin function settings (verify_jwt off)
+supabase/functions/notify-admin/index.ts
+                            Order/message email notifications via Resend
 src/
   main.tsx                  React root: QueryClient + BrowserRouter
   App.tsx                   Shell + URL ↔ route sync (React Router)
@@ -129,6 +148,31 @@ There is deliberately no public admin registration. Options:
   `/admin/login`.
 
 Further admins are promoted from Admin → Customers.
+
+### Email notifications (new order / new message → admin Gmail)
+
+Database triggers in `setup.sql` call the `notify-admin` Edge Function
+whenever an order or contact message is saved; it emails every admin
+profile through [Resend](https://resend.com). One-time setup:
+
+1. Re-run the updated `supabase/setup.sql` once (adds the triggers,
+   `contact_messages` and the `email_notifications` log).
+2. Deploy the function with JWT verification **off** (the trigger calls
+   it without a user token; `supabase/config.toml` already sets this):
+   `supabase functions deploy notify-admin --no-verify-jwt`
+   — or paste `supabase/functions/notify-admin/index.ts` into
+   Supabase → Edge Functions → Deploy a new function, named
+   `notify-admin`, with "Verify JWT" turned off.
+3. In Supabase → Edge Functions → **Secrets**, add
+   `RESEND_API_KEY` = your Resend API key (Sending access). The key
+   lives only in that secret — never in this repo or the app code.
+4. Sender is `onboarding@resend.dev`, which Resend only allows to email
+   the Resend account's own address — so the admin Gmail must be the
+   same email as the Resend account (confirmed for this store; no
+   domain verification needed). To send to a different address later,
+   verify a domain in Resend and set the `NOTIFY_FROM_EMAIL` secret.
+5. Admin → Settings → **Email notifications** shows the setup status
+   and has a **Send test email** button.
 
 ## 3. Deploy on Vercel
 
