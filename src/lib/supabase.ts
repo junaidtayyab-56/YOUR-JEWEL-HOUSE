@@ -42,4 +42,6 @@ export const SUPABASE_TABLES = [
   "coupons",
   "newsletter_subscribers",
   "site_settings",
+  "stories",
+  "contact_messages",
 ] as const;

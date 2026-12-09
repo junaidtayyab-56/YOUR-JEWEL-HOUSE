@@ -100,6 +100,11 @@ export interface Order {
   paymentMethod: string;
   paymentStatus: string;
   status: string;
+  dispatchedAt: string | null;
+  deliveredAt: string | null;
+  etaMinDays: number | null;
+  etaMaxDays: number | null;
+  trackingMessage: string;
   supabaseSaved: boolean;
   supabaseNote: string;
   createdAt: string;
@@ -126,6 +131,10 @@ export interface Coupon {
   discountValue: number;
   minSubtotal: number;
   isActive: boolean;
+  expiresAt: string | null;
+  firstOrderOnly: boolean;
+  usageLimit: number | null;
+  usedCount: number;
 }
 
 export interface AdminCustomer {
@@ -195,6 +204,12 @@ export interface Story {
   isPublished: boolean;
   sortOrder: number;
   createdAt: string;
+}
+
+// Admin-only story shape: adds the view count, which customers never
+// receive (the public Story above deliberately has no viewCount).
+export interface AdminStory extends Story {
+  viewCount: number;
 }
 
 export interface SupabaseTableStatus {
