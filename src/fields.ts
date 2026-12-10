@@ -32,6 +32,7 @@ export const FIELDS = {
   },
   // Coupon code is optional: an empty coupon box must never block checkout.
   validateCoupon: { code: optionalText(40) },
+  askStoreAssistant: { message: text(500) },
   trackOrder: { orderNumber: text(40), contact: text(120) },
   login: { email: text(120), password: text(200) },
   register: {

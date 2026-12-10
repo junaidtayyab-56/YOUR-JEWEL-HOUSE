@@ -1,6 +1,12 @@
 // Cart, wishlist, checkout and order confirmation.
 
-import { useEffect, useState, type FormEvent, type ReactNode } from "react";
+import {
+  useEffect,
+  useRef,
+  useState,
+  type FormEvent,
+  type ReactNode,
+} from "react";
 import { useMutation, useQuery } from "@tanstack/react-query";
 import {
 ArrowRight,
@@ -15,10 +21,16 @@ ShoppingBag,
 Tag,
 Trash2,
 Truck,
+User,
 } from "lucide-react";
 import { api } from "../api";
 import { FIELDS } from "../fields";
 import { img } from "../images";
+import {
+  trackMetaAddToCart,
+  trackMetaInitiateCheckout,
+  trackMetaPurchase,
+} from "../metaPixel";
 import { Eyebrow, OrderTracking, ProductCard, orderStatusLabel } from "../components";
 import { useCartProducts } from "./Shop";
 import {
@@ -26,16 +38,19 @@ effectivePrice,
 formatRs,
 useStore,
 type Order,
+type Product,
 } from "../context/store";
 
 function QtyControl({
   productId,
   qty,
   max,
+  product,
 }: {
   productId: number;
   qty: number;
   max: number;
+  product?: Product;
 }) {
   const { setQty } = useStore();
   const atMax = qty >= max;
@@ -49,7 +64,7 @@ function QtyControl({
       >
         <Minus size={13} />
       </button>
-      <span className="w-7 text-center text-sm font-medium" aria-live="polite">
+      <span className="min-w-7 px-0.5 text-center text-sm font-medium" aria-live="polite">
         {qty}
       </span>
       <button
@@ -57,8 +72,12 @@ function QtyControl({
         aria-label="Increase quantity"
         disabled={atMax}
         aria-disabled={atMax}
-        title={atMax ? `Only ${max} in stock` : undefined}
-        onClick={() => setQty(productId, Math.min(max, qty + 1))}
+        title={atMax && Number.isFinite(max) ? `Only ${max} in stock` : undefined}
+        onClick={() => {
+          setQty(productId, qty + 1, max);
+          // One more piece entered the bag.
+          if (product && !atMax) trackMetaAddToCart(product, 1);
+        }}
         className="flex h-11 w-10 items-center justify-center disabled:cursor-not-allowed disabled:opacity-35"
       >
         <Plus size={13} />
@@ -161,7 +180,16 @@ export function AvailableCoupons({
 // -------------------------------------------------------------------- cart
 
 export function CartPage() {
-  const { navigate, removeFromCart, setPendingCoupon, token, customer } = useStore();
+  const {
+    navigate,
+    removeFromCart,
+    setPendingCoupon,
+    token,
+    customer,
+    isSignedIn,
+    sessionLoading,
+    goToCheckout,
+  } = useStore();
   const [couponInput, setCouponInput] = useState("");
   const [cartCoupon, setCartCoupon] = useState<{ code: string; discount: number; deliveryFee: number; subtotal: number } | null>(null);
   const [couponMsg, setCouponMsg] = useState<string | null>(null);
@@ -200,7 +228,9 @@ export function CartPage() {
   }, [cartCoupon, subtotal]);
   // Stock can change while a piece sits in the bag: any line asking for
   // more than the store now holds blocks checkout until it is fixed.
-  const stockIssues = lines.filter(({ line, product }) => line.qty > product.stock);
+  const stockIssues = lines.filter(
+    ({ line, product }) => !product.unlimitedOrders && line.qty > product.stock,
+  );
 
   if (!isPending && lines.length === 0) {
     return (
@@ -265,28 +295,42 @@ export function CartPage() {
                     >
                       {product.name}
                     </button>
-                    {product.stock <= 0 ? (
+                    {!product.unlimitedOrders && product.stock <= 0 ? (
                       <p role="alert" className="mt-1 text-xs font-medium text-[#9c3d2e]">
                         Out of Stock — this piece sold out while it was in your
                         bag. Please remove it to continue.
                       </p>
-                    ) : product.stock < line.qty ? (
+                    ) : !product.unlimitedOrders && product.stock < line.qty ? (
                       <p role="alert" className="mt-1 text-xs text-[#9c3d2e]">
                         Stock changed — only {product.stock} left in stock now.
                         Please reduce the quantity.
                       </p>
-                    ) : product.stock <= 5 ? (
+                    ) : !product.unlimitedOrders && product.stock <= 5 ? (
                       <p className="mt-1 text-xs text-[#81796e]">
                         Only {product.stock} left in stock.
                       </p>
                     ) : null}
+                    {product.paymentOption === "advance" && (
+                      <p className="mt-1 text-xs font-medium text-[#a98850]">
+                        Advance payment — pay before dispatch
+                      </p>
+                    )}
                   </div>
                   <p className="shrink-0 text-[15px] font-medium">
                     {formatRs(effectivePrice(product) * line.qty)}
                   </p>
                 </div>
                 <div className="mt-auto flex items-center justify-between pt-3">
-                  <QtyControl productId={line.productId} qty={line.qty} max={Math.max(product.stock, 1)} />
+                  <QtyControl
+                    productId={line.productId}
+                    qty={line.qty}
+                    product={product}
+                    max={
+                      product.unlimitedOrders
+                        ? Number.POSITIVE_INFINITY
+                        : Math.max(product.stock, 1)
+                  }
+                  />
                   <button
                     type="button"
                     aria-label={`Remove ${product.name} from bag`}
@@ -306,7 +350,7 @@ export function CartPage() {
             actionLabel="Use at checkout"
             onUse={(code) => {
               setPendingCoupon(code);
-              navigate({ name: "checkout" });
+              goToCheckout();
             }}
           />
           <div className="border border-[#e8e2d8] bg-white p-4 sm:p-6">
@@ -376,11 +420,18 @@ export function CartPage() {
           <button
             type="button"
             disabled={stockIssues.length > 0}
-            onClick={() => navigate({ name: "checkout" })}
+            onClick={goToCheckout}
             className="mt-5 inline-flex w-full items-center justify-center gap-2 bg-[#29251f] py-4 text-[11px] font-semibold uppercase tracking-[0.2em] text-[#faf8f4] transition hover:bg-[#c5a46d] disabled:cursor-not-allowed disabled:bg-[#d8d0c0]"
           >
             Proceed to Checkout <ArrowRight size={15} />
           </button>
+          {!isSignedIn && !sessionLoading && (
+            <p className="mt-3 text-center text-xs font-light text-[#81796e]">
+              An account is needed to place an order. Create yours in a
+              minute — your bag stays saved, and you stay signed in on
+              this device.
+            </p>
+          )}
           <button
             type="button"
             onClick={() => navigate({ name: "shop" })}
@@ -449,11 +500,18 @@ export function WishlistPage() {
             <ProductCard product={p} />
             <button
               type="button"
-              disabled={p.stock <= 0}
-              onClick={() => addToCart(p.id, 1, p.stock)}
+              disabled={!p.unlimitedOrders && p.stock <= 0}
+              onClick={() =>
+                addToCart(
+                  p.id,
+                  1,
+                  p.unlimitedOrders ? undefined : p.stock,
+                  p,
+                )
+              }
               className="mt-2 w-full border border-[#29251f] py-2.5 text-[10px] font-semibold uppercase tracking-[0.18em] transition hover:bg-[#29251f] hover:text-[#faf8f4] disabled:cursor-not-allowed disabled:border-[#d8d0c0] disabled:text-[#81796e] disabled:hover:bg-transparent"
             >
-              {p.stock <= 0 ? "Out of Stock" : "Move to bag"}
+              {!p.unlimitedOrders && p.stock <= 0 ? "Out of Stock" : "Move to bag"}
             </button>
           </div>
         ))}
@@ -470,9 +528,17 @@ const labelCls =
   "mb-1.5 block text-xs font-medium uppercase tracking-[0.14em] text-[#81796e]";
 
 export function CheckoutPage() {
-  const { navigate, token, customer, clearCart, pendingCoupon, setPendingCoupon } =
-    useStore();
-  const { lines, subtotal } = useCartProducts();
+  const {
+    navigate,
+    token,
+    customer,
+    isSignedIn,
+    sessionLoading,
+    clearCart,
+    pendingCoupon,
+    setPendingCoupon,
+  } = useStore();
+  const { lines, subtotal, refetch: refetchCartProducts } = useCartProducts();
   const storefront = useQuery({
     queryKey: ["storefront"],
     queryFn: () => api.getStorefront({}),
@@ -494,6 +560,14 @@ export function CheckoutPage() {
   const [applied, setApplied] = useState<{ code: string; discount: number; deliveryFee: number; subtotal: number } | null>(null);
   const [couponMsg, setCouponMsg] = useState<string | null>(null);
   const [payment, setPayment] = useState<"cod" | "online">("cod");
+  // Payment follows the admin's per-product choice: if any piece in
+  // the bag is set to advance payment, the whole order is paid
+  // first (before dispatch) and Cash on Delivery is not offered.
+  // The server derives the same rule from the products themselves.
+  const advanceLines = lines.filter(
+    ({ product }) => product.paymentOption === "advance",
+  );
+  const advanceRequired = advanceLines.length > 0;
   const [formError, setFormError] = useState<string | null>(null);
   const [prefilledFor, setPrefilledFor] = useState<number | null>(null);
 
@@ -519,11 +593,32 @@ export function CheckoutPage() {
   // Stock is re-checked here against the live catalogue (the summary
   // below reads fresh product data), and the server re-validates once
   // more — including against Supabase — when the order is placed.
-  const stockIssues = lines.filter(({ line, product }) => line.qty > product.stock);
+  const stockIssues = lines.filter(
+    ({ line, product }) => !product.unlimitedOrders && line.qty > product.stock,
+  );
   const baseDelivery = subtotal >= freeAbove || subtotal === 0 ? 0 : fee;
   const discount = applied?.discount ?? 0;
   const delivery = applied ? applied.deliveryFee : baseDelivery;
   const total = subtotal - discount + delivery;
+
+  // Meta Pixel InitiateCheckout — once, when the signed-in customer
+  // actually reaches the checkout form with pieces in the bag.
+  const initiateCheckoutTracked = useRef(false);
+  useEffect(() => {
+    if (
+      initiateCheckoutTracked.current ||
+      sessionLoading ||
+      !isSignedIn ||
+      lines.length === 0
+    ) {
+      return;
+    }
+    initiateCheckoutTracked.current = true;
+    trackMetaInitiateCheckout(
+      lines.map(({ line, product }) => ({ product, quantity: line.qty })),
+      subtotal,
+    );
+  }, [isSignedIn, lines, sessionLoading, subtotal]);
 
   const couponMutation = useMutation({
     mutationFn: (code: string) =>
@@ -561,7 +656,7 @@ export function CheckoutPage() {
         postalCode: postalCode.trim(),
         instructions: instructions.trim(),
         couponCode: applied?.code ?? "",
-        paymentMethod: payment,
+        paymentMethod: advanceRequired ? "advance" : payment,
       }),
     onSuccess: (res) => {
       clearCart();
@@ -584,10 +679,37 @@ export function CheckoutPage() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [pendingCoupon, lines.length, subtotal]);
 
-  const submit = (e: FormEvent) => {
+  const submit = async (e: FormEvent) => {
     e.preventDefault();
     if (lines.length === 0) {
       setFormError("Your bag is empty.");
+      return;
+    }
+    // Live stock re-check at the moment of ordering: re-read the bag's
+    // products right now (stock may have changed since this page
+    // loaded) and refuse before anything is sent if any line asks for
+    // more than the store holds. The server checks once more inside
+    // place_order, so an over-stock order cannot be saved either way.
+    const fresh = await refetchCartProducts();
+    const freshById = new Map(
+      (fresh.data?.products ?? []).map((p) => [p.id, p]),
+    );
+    const freshIssues = lines
+      .map(({ line, product }) => ({
+        line,
+        product: freshById.get(line.productId) ?? product,
+      }))
+      .filter(
+        ({ line, product }) =>
+          !product.unlimitedOrders && line.qty > product.stock,
+      );
+    if (freshIssues.length > 0) {
+      const first = freshIssues[0]!;
+      setFormError(
+        first.product.stock <= 0
+          ? `${first.product.name} is now Out of Stock. Please remove it from your order to continue.`
+          : `Only ${first.product.stock} × ${first.product.name} left in stock. Please reduce the quantity in your order summary.`,
+      );
       return;
     }
     if (stockIssues.length > 0) {
@@ -618,6 +740,66 @@ export function CheckoutPage() {
           text="Your bag is empty. Add a piece or two, then return here to complete your order."
           cta="Browse the collection"
         />
+      </main>
+    );
+  }
+
+  // An order is placed only after the customer has an account.
+  // While the saved session is restoring we wait — a signed-in
+  // customer is never asked to sign in again. Guests create their
+  // account (or sign in) and land straight back here, bag intact.
+  if (sessionLoading) {
+    return (
+      <main className="mx-auto max-w-md px-4 py-20 text-center">
+        <p className="font-light text-[#81796e]" role="status">
+          Loading your account…
+        </p>
+      </main>
+    );
+  }
+  if (!isSignedIn) {
+    return (
+      <main className="mx-auto max-w-md px-4 py-16 text-center">
+        <div className="mx-auto flex h-16 w-16 items-center justify-center rounded-full bg-[#f1ede5] text-[#a98850]">
+          <User size={26} />
+        </div>
+        <Eyebrow>Almost yours</Eyebrow>
+        <h1 className="font-display mt-2 text-3xl font-medium">
+          Create your account to order
+        </h1>
+        <p className="mt-3 font-light leading-relaxed text-[#81796e]">
+          Orders are placed with a YOUR JEWEL HOUSE account, so you can
+          track every order from your profile. It takes a minute — your
+          bag ({formatRs(subtotal)}) stays saved, and once your account
+          is made you stay signed in on this device.
+        </p>
+        <div className="mt-7 flex flex-col justify-center gap-3 sm:flex-row">
+          <button
+            type="button"
+            onClick={() =>
+              navigate({ name: "register", next: { name: "checkout" } })
+            }
+            className="bg-[#29251f] px-7 py-3.5 text-[11px] font-semibold uppercase tracking-[0.18em] text-[#faf8f4] transition hover:bg-[#c5a46d]"
+          >
+            Create account
+          </button>
+          <button
+            type="button"
+            onClick={() =>
+              navigate({ name: "login", next: { name: "checkout" } })
+            }
+            className="px-7 py-3.5 text-[11px] font-semibold uppercase tracking-[0.18em] ring-1 ring-[#29251f] transition hover:bg-white"
+          >
+            Sign in
+          </button>
+        </div>
+        <button
+          type="button"
+          onClick={() => navigate({ name: "cart" })}
+          className="mt-6 text-[11px] font-semibold uppercase tracking-[0.18em] text-[#29251f] underline decoration-[#c5a46d] decoration-2 underline-offset-8"
+        >
+          Back to your bag
+        </button>
       </main>
     );
   }
@@ -666,6 +848,27 @@ export function CheckoutPage() {
           <section>
             <h2 className="font-display text-2xl font-medium">Payment Method</h2>
             <div className="mt-5 space-y-3">
+              {advanceRequired ? (
+                <div className="flex gap-4 border border-[#c5a46d] bg-white p-5">
+                  <input type="radio" name="payment" value="advance" checked readOnly aria-label="Advance Payment — payment first, before dispatch" className="mt-1 h-5 w-5 accent-[#c5a46d]" />
+                  <span>
+                    <span className="flex items-center gap-2 font-medium">
+                      <Banknote size={18} className="text-[#a98850]" /> Advance Payment
+                    </span>
+                    <span className="mt-1 block text-sm font-light text-[#81796e]">
+                      {advanceLines.map(({ product }) => product.name).join(", ")}{" "}
+                      {advanceLines.length === 1
+                        ? "is an advance-payment piece"
+                        : "are advance-payment pieces"} — payment
+                      is taken first, before dispatch, so Cash on Delivery is
+                      not available for this order. Please keep{" "}
+                      {formatRs(total)} ready; we will contact you after you
+                      place the order to arrange the advance payment.
+                    </span>
+                  </span>
+                </div>
+              ) : (
+                <>
               <label className={`flex cursor-pointer gap-4 border p-5 transition ${payment === "cod" ? "border-[#c5a46d] bg-white" : "border-[#e8e2d8] bg-white/60"}`}>
                 <input type="radio" name="payment" value="cod" checked={payment === "cod"} onChange={() => setPayment("cod")} className="mt-1 h-5 w-5 accent-[#c5a46d]" />
                 <span>
@@ -691,6 +894,8 @@ export function CheckoutPage() {
                   </span>
                 </span>
               </label>
+                </>
+              )}
             </div>
           </section>
 
@@ -716,6 +921,9 @@ export function CheckoutPage() {
                   <span className="min-w-0 flex-1">
                     <span className="block truncate text-sm font-medium">{product.name}</span>
                     <span className="block text-xs text-[#81796e]">{product.categoryName}</span>
+                    {product.paymentOption === "advance" && (
+                      <span className="block text-xs font-medium text-[#a98850]">Advance payment</span>
+                    )}
                   </span>
                   <span className="text-sm font-medium">
                     {formatRs(effectivePrice(product) * line.qty)}
@@ -725,17 +933,22 @@ export function CheckoutPage() {
                   <QtyControl
                     productId={line.productId}
                     qty={line.qty}
-                    max={Math.max(product.stock, 1)}
+                    product={product}
+                    max={
+                      product.unlimitedOrders
+                        ? Number.POSITIVE_INFINITY
+                        : Math.max(product.stock, 1)
+                    }
                   />
-                  {product.stock <= 0 ? (
+                  {!product.unlimitedOrders && product.stock <= 0 ? (
                     <span role="alert" className="text-right text-xs font-medium text-[#9c3d2e]">
                       Out of Stock — please remove this piece
                     </span>
-                  ) : line.qty > product.stock ? (
+                  ) : !product.unlimitedOrders && line.qty > product.stock ? (
                     <span role="alert" className="text-right text-xs text-[#9c3d2e]">
                       Only {product.stock} left — reduce the quantity
                     </span>
-                  ) : product.stock <= 5 ? (
+                  ) : !product.unlimitedOrders && product.stock <= 5 ? (
                     <span className="text-right text-xs text-[#81796e]">
                       Only {product.stock} left in stock
                     </span>
@@ -846,6 +1059,15 @@ export function ConfirmationPage({ orderNumber }: { orderNumber: string }) {
   });
   const order: Order | null | undefined = query.data?.order;
 
+  // Meta Pixel Purchase — on the confirmation screen, once per order
+  // (the helper dedupes refreshes/revisits by order number), with the
+  // saved order total in PKR. Cancelled/returned orders never count.
+  useEffect(() => {
+    if (!order) return;
+    if (order.status === "cancelled" || order.status === "returned") return;
+    trackMetaPurchase(order);
+  }, [order]);
+
   return (
     <main className="mx-auto max-w-3xl px-4 py-12 sm:px-6">
       {query.isPending ? (
@@ -871,7 +1093,9 @@ export function ConfirmationPage({ orderNumber }: { orderNumber: string }) {
             <p className="mx-auto mt-3 max-w-md font-light text-[#81796e]">
               Your order has been saved and our studio is preparing it. Please
               keep <strong className="font-medium text-[#29251f]">{formatRs(order.total)}</strong>{" "}
-              ready for Cash on Delivery.
+              {order.paymentMethod === "advance"
+                ? "ready for advance payment — we will contact you to arrange payment before dispatch."
+                : "ready for Cash on Delivery."}
             </p>
             <p className="mt-4 inline-block border border-[#c5a46d] px-4 py-2 text-sm tracking-[0.14em]">
               ORDER <span className="font-semibold">{order.orderNumber}</span>
@@ -910,7 +1134,13 @@ export function ConfirmationPage({ orderNumber }: { orderNumber: string }) {
             </section>
             <section className="border border-[#e8e2d8] bg-white p-6">
               <h2 className="text-[11px] font-semibold uppercase tracking-[0.22em] text-[#a98850]">Payment</h2>
-              <p className="mt-3 font-medium">Cash on Delivery</p>
+              <p className="mt-3 font-medium">
+                {order.paymentMethod === "advance"
+                  ? order.paymentStatus === "paid"
+                    ? "Advance Payment — received"
+                    : "Advance Payment — payment first, before dispatch"
+                  : "Cash on Delivery"}
+              </p>
               <p className="font-light text-[#5c554b]">
                 Status: {orderStatusLabel(order.status)}
                 <br />

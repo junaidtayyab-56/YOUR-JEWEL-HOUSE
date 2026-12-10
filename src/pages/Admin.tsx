@@ -134,7 +134,7 @@ export function AdminLoginPage() {
   });
 
   return (
-    <main className="mx-auto max-w-md px-4 py-12 sm:px-6">
+    <main className="mx-auto max-w-md px-4 pb-28 pt-12 sm:px-6">
       <button
         type="button"
         onClick={() => navigate({ name: "home" })}
@@ -448,7 +448,7 @@ export function AdminShell({ section }: { section: AdminSection }) {
             </span>
           </div>
         </header>
-        <main className="mx-auto max-w-6xl px-4 py-7 sm:px-6">
+        <main className="mx-auto max-w-6xl px-4 pb-28 pt-7 sm:px-6">
           {section === "overview" && <OverviewSection token={token} />}
           {section === "homepage" && <HomepageSection token={token} />}
           {section === "stories" && <StoriesSection token={token} />}

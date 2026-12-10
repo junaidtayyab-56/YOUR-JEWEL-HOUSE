@@ -4,6 +4,12 @@
 // against database prices and stock by the placeOrder action at checkout.
 // The wishlist persists server-side for signed-in customers; guests keep a
 // local list that is merged into their account the first time they sign in.
+//
+// Accounts: browsing and the bag work as a guest, but placing an order
+// needs an account. Once a customer has created an account (or signed
+// in) the session is kept on this device — the token lives in
+// localStorage and the session is restored on every visit, so they
+// never have to sign in again unless they sign out themselves.
 
 import {
 createContext,
@@ -17,6 +23,10 @@ type ReactNode,
 } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { api, type ApiResponse } from "../api";
+import {
+  trackMetaAddToCart,
+  type MetaPixelProduct,
+} from "../metaPixel";
 
 export type Customer = ApiResponse<typeof api, "getSession">["customer"];
 export type Product = ApiResponse<typeof api, "listProducts">["products"][number];
@@ -77,14 +87,27 @@ interface StoreValue {
   token: string;
   customer: NonNullable<Customer>;
   isSignedIn: boolean;
+  // True while the saved session is still being restored on load.
+  // Pages that require an account (profile, checkout) wait for this
+  // instead of treating a signed-in customer as a guest.
+  sessionLoading: boolean;
   signIn: (token: string) => void;
   signOut: () => Promise<void>;
+  // Orders need an account: signed-in customers go straight to
+  // checkout; guests go to sign in (or create their account) first
+  // and land back on checkout afterwards, bag intact.
+  goToCheckout: () => void;
   cart: CartLine[];
   cartCount: number;
   pendingCoupon: string;
   setPendingCoupon: (code: string) => void;
-  addToCart: (productId: number, qty?: number, maxStock?: number) => void;
-  setQty: (productId: number, qty: number) => void;
+  addToCart: (
+    productId: number,
+    qty?: number,
+    maxStock?: number,
+    trackingProduct?: MetaPixelProduct,
+  ) => void;
+  setQty: (productId: number, qty: number, maxStock?: number) => void;
   removeFromCart: (productId: number) => void;
   clearCart: () => void;
   wishlistIds: number[];
@@ -111,7 +134,10 @@ export function normalizeCart(lines: CartLine[]): CartLine[] {
   const merged = new Map<number, number>();
   for (const l of lines) {
     if (!l || typeof l.productId !== "number" || typeof l.qty !== "number") continue;
-    merged.set(l.productId, Math.min(20, (merged.get(l.productId) ?? 0) + l.qty));
+    merged.set(
+      l.productId,
+      Math.min(100_000, (merged.get(l.productId) ?? 0) + l.qty),
+    );
   }
   return [...merged.entries()].map(([productId, qty]) => ({ productId, qty }));
 }
@@ -132,17 +158,31 @@ export function StoreProvider({ children }: { children: ReactNode }) {
   const [toast, setToast] = useState<string | null>(null);
   const toastTimer = useRef<number | undefined>(undefined);
 
+  // The saved session is restored on every visit: this query always
+  // runs on load (even with no local token, so a persisted account
+  // session is picked back up), and account-only pages wait for it
+  // via sessionLoading instead of bouncing a signed-in customer to
+  // the login page. Signing in once is enough — the customer stays
+  // signed in on this device until they sign out.
   const session = useQuery({
     queryKey: ["session", token],
     queryFn: () => api.getSession({ token }),
-    enabled: token.length > 0,
   });
   const customer = session.data?.customer ?? null;
+  const sessionLoading = session.isPending;
+
+  // A saved token that no longer resolves to an account is dropped,
+  // so the store never shows a half-signed-in state.
+  useEffect(() => {
+    if (token && session.isSuccess && !session.data.customer) {
+      setToken("");
+    }
+  }, [token, session.isSuccess, session.data]);
 
   const serverWishlist = useQuery({
     queryKey: ["wishlist", token],
     queryFn: () => api.getWishlist({ token }),
-    enabled: Boolean(token && customer),
+    enabled: Boolean(customer),
   });
 
   const wishlistIds = customer
@@ -199,6 +239,17 @@ export function StoreProvider({ children }: { children: ReactNode }) {
     requestAnimationFrame(() => requestAnimationFrame(reset));
   }, []);
 
+  const goToCheckout = useCallback(() => {
+    // While the saved session is still restoring, go to checkout and
+    // let that page wait — a signed-in customer must never be sent
+    // to login by a half-loaded session.
+    if (customer || sessionLoading) {
+      navigate({ name: "checkout" });
+    } else {
+      navigate({ name: "login", next: { name: "checkout" } });
+    }
+  }, [customer, sessionLoading, navigate]);
+
   const signIn = useCallback(
     (newToken: string) => {
       setToken(newToken);
@@ -235,11 +286,17 @@ export function StoreProvider({ children }: { children: ReactNode }) {
   }, [token]);
 
   const addToCart = useCallback(
-    (productId: number, qty = 1, maxStock?: number) => {
+    (
+      productId: number,
+      qty = 1,
+      maxStock?: number,
+      trackingProduct?: MetaPixelProduct,
+    ) => {
       // Stock is a hard ceiling: the bag can never hold more of a piece
       // than the store has. Callers that know the product pass its stock;
-      // the server re-validates everything again at checkout regardless.
-      const cap = Math.min(20, maxStock ?? 20);
+      // for a product the admin marked for unlimited orders they pass
+      // no ceiling at all. The server re-validates at checkout anyway.
+      const cap = maxStock ?? Number.POSITIVE_INFINITY;
       if (maxStock !== undefined && maxStock <= 0) {
         showToast("This piece is out of stock right now.");
         return;
@@ -249,9 +306,11 @@ export function StoreProvider({ children }: { children: ReactNode }) {
         showToast(`Only ${cap} in stock — your bag already holds the maximum.`);
         return;
       }
-      const capped = existing
-        ? existing.qty + qty > cap
-        : qty > cap;
+      const addedQty = Math.max(
+        0,
+        Math.min(qty, cap - (existing?.qty ?? 0)),
+      );
+      const capped = addedQty < qty;
       setCart((prev) => {
         const line = prev.find((l) => l.productId === productId);
         if (line) {
@@ -263,6 +322,11 @@ export function StoreProvider({ children }: { children: ReactNode }) {
         }
         return [...prev, { productId, qty: Math.min(cap, qty) }];
       });
+      // Meta Pixel AddToCart — only for the quantity that actually
+      // entered the bag (never for a stock-capped no-op).
+      if (trackingProduct && addedQty > 0) {
+        trackMetaAddToCart(trackingProduct, addedQty);
+      }
       showToast(
         capped
           ? `Added — only ${cap} in stock, so your bag holds all of them.`
@@ -272,13 +336,24 @@ export function StoreProvider({ children }: { children: ReactNode }) {
     [cart, showToast],
   );
 
-  const setQty = useCallback((productId: number, qty: number) => {
-    setCart((prev) =>
-      qty <= 0
-        ? prev.filter((l) => l.productId !== productId)
-        : prev.map((l) => (l.productId === productId ? { ...l, qty } : l)),
-    );
-  }, []);
+  const setQty = useCallback(
+    (productId: number, qty: number, maxStock?: number) => {
+      // Same hard ceiling as addToCart: a bag line can never be set
+      // above the stock the store holds (cart/checkout pass the live
+      // stock as maxStock; unlimited-orders products pass no ceiling).
+      // The server re-validates at checkout too.
+      const cap = maxStock ?? Number.POSITIVE_INFINITY;
+      const cappedQty = Math.min(qty, cap);
+      setCart((prev) =>
+        cappedQty <= 0
+          ? prev.filter((l) => l.productId !== productId)
+          : prev.map((l) =>
+              l.productId === productId ? { ...l, qty: cappedQty } : l,
+            ),
+      );
+    },
+    [],
+  );
 
   const removeFromCart = useCallback((productId: number) => {
     setCart((prev) => prev.filter((l) => l.productId !== productId));
@@ -322,8 +397,10 @@ export function StoreProvider({ children }: { children: ReactNode }) {
       token,
       customer: customer as NonNullable<Customer>,
       isSignedIn: Boolean(customer),
+      sessionLoading,
       signIn,
       signOut,
+      goToCheckout,
       cart,
       cartCount: cart.reduce((sum, l) => sum + l.qty, 0),
       pendingCoupon,
@@ -342,8 +419,10 @@ export function StoreProvider({ children }: { children: ReactNode }) {
       navigate,
       token,
       customer,
+      sessionLoading,
       signIn,
       signOut,
+      goToCheckout,
       cart,
       pendingCoupon,
       setPendingCoupon,

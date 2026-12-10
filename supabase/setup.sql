@@ -43,6 +43,8 @@ create table if not exists public.products (
   price integer not null check (price >= 0),
   sale_price integer check (sale_price is null or sale_price >= 0),
   stock integer not null default 0 check (stock >= 0),
+  unlimited_orders boolean not null default false,
+  payment_option text not null default 'cod' check (payment_option in ('cod', 'advance')),
   is_published boolean not null default true,
   is_featured boolean not null default false,
   is_bestseller boolean not null default false,
@@ -51,6 +53,33 @@ create table if not exists public.products (
 );
 create index if not exists products_category_idx on public.products (category_id);
 create index if not exists products_published_idx on public.products (is_published);
+-- Admin "Unlimited orders" option, next to the stock quantity: when
+-- true, orders for that product come unlimited and the stock quantity
+-- neither limits nor is deducted by an order. When false (default),
+-- only as many can be ordered as the stock allows, no more. Added
+-- idempotently so existing installs gain it on a setup.sql re-run.
+alter table public.products
+  add column if not exists unlimited_orders boolean not null default false;
+-- Admin payment choice per product: 'cod' = Cash on Delivery (pay
+-- when the order arrives, the default), 'advance' = payment first,
+-- before dispatch. The admin decides per product; an order that
+-- contains any 'advance' product is an advance-payment order as a
+-- whole (place_order below derives this from the products table,
+-- never from the client). Added idempotently for existing installs.
+alter table public.products
+  add column if not exists payment_option text not null default 'cod';
+do $$
+begin
+  if not exists (
+    select 1 from pg_constraint
+     where conname = 'products_payment_option_check'
+       and conrelid = 'public.products'::regclass
+  ) then
+    alter table public.products
+      add constraint products_payment_option_check
+      check (payment_option in ('cod', 'advance'));
+  end if;
+end $$;
 
 -- ---------------------------------------------------------- product_images
 create table if not exists public.product_images (
@@ -114,7 +143,7 @@ create table if not exists public.orders (
   coupon_code text,
   delivery_fee integer not null default 0,
   total integer not null,
-  payment_method text not null default 'cod' check (payment_method in ('cod', 'online')),
+  payment_method text not null default 'cod' check (payment_method in ('cod', 'online', 'advance')),
   payment_status text not null default 'pay_on_delivery',
   status text not null default 'placed',
   -- Order tracking shown to the customer in My Orders: when the admin
@@ -134,6 +163,26 @@ alter table public.orders add column if not exists delivered_at timestamptz;
 alter table public.orders add column if not exists eta_min_days integer;
 alter table public.orders add column if not exists eta_max_days integer;
 alter table public.orders add column if not exists tracking_message text not null default '';
+-- Orders may now be advance-payment orders (payment_method 'advance',
+-- payment_status 'advance_pending' until the admin marks it paid).
+-- Replace any older payment_method check that only allowed
+-- 'cod'/'online' so advance orders can be saved.
+do $$
+declare
+  v_con record;
+begin
+  for v_con in
+    select conname from pg_constraint
+     where conrelid = 'public.orders'::regclass
+       and contype = 'c'
+       and pg_get_constraintdef(oid) like '%payment_method%'
+  loop
+    execute format('alter table public.orders drop constraint %I', v_con.conname);
+  end loop;
+  alter table public.orders
+    add constraint orders_payment_method_check
+    check (payment_method in ('cod', 'online', 'advance'));
+end $$;
 create index if not exists orders_customer_idx on public.orders (customer_id);
 create index if not exists orders_created_idx on public.orders (created_at desc);
 
@@ -389,15 +438,17 @@ create policy wishlist_items_own on public.wishlist_items
     or exists (select 1 from public.wishlists w where w.id = wishlist_id and w.user_id = auth.uid())
   );
 
--- orders: customers insert a fresh 'placed' order and read only their own;
--- prices/status can only be changed by admins afterwards.
+-- orders: NO direct inserts. Orders are created only by the
+-- place_order() SECURITY DEFINER function below, which locks the
+-- product rows, re-checks live stock, decrements it and inserts the
+-- order in one transaction — so no order can ever exceed the stock
+-- on hand, whatever the client sends. (The old direct-insert policy
+-- let any holder of the anon key write an order row without the
+-- stock check; dropping it closes that bypass. Re-running this SQL
+-- removes the policy from projects that still have it.)
+-- Customers read only their own orders; prices/status can only be
+-- changed by admins afterwards.
 drop policy if exists orders_insert_checkout on public.orders;
-create policy orders_insert_checkout on public.orders
-  for insert with check (
-    status = 'placed'
-    and payment_status in ('pay_on_delivery', 'pending')
-    and (customer_id is null or customer_id = auth.uid() or public.is_admin())
-  );
 drop policy if exists orders_select_own on public.orders;
 create policy orders_select_own on public.orders
   for select using (customer_id = auth.uid() or public.is_admin());
@@ -408,16 +459,11 @@ drop policy if exists orders_admin_delete on public.orders;
 create policy orders_admin_delete on public.orders
   for delete using (public.is_admin());
 
--- order_items: tied to the parent order (guest orders carry no account)
+-- order_items: written only by place_order() (see orders above) or
+-- by an admin (order_items_admin_write below). No direct checkout
+-- inserts — an item row must never exist without the atomic stock
+-- check and decrement that place_order performs.
 drop policy if exists order_items_insert_checkout on public.order_items;
-create policy order_items_insert_checkout on public.order_items
-  for insert with check (
-    public.is_admin()
-    or exists (
-      select 1 from public.orders o
-      where o.id = order_id and (o.customer_id is null or o.customer_id = auth.uid())
-    )
-  );
 drop policy if exists order_items_select_own on public.order_items;
 create policy order_items_select_own on public.order_items
   for select using (
@@ -577,7 +623,7 @@ insert into public.site_settings (key, value) values
   ('hero_eyebrow', 'The New Collection'),
   ('hero_title_top', 'Elegance in'),
   ('hero_title_accent', 'Detail.'),
-  ('hero_subtitle', 'Hand-finished artificial jewellery in warm champagne gold — necklaces, earrings, rings and sets designed to be worn, loved and kept. Delivered across Pakistan, payable on delivery.'),
+  ('hero_subtitle', 'Hand-finished artificial jewellery in warm champagne gold — necklaces, earrings, rings and sets designed to be worn, loved and kept. Delivered across Pakistan — Cash on Delivery or advance payment, as marked on each piece.'),
   ('hero_caption_kicker', 'As worn'),
   ('hero_caption', 'The Layered Gold Edit')
 on conflict (key) do nothing;
@@ -588,6 +634,14 @@ update public.site_settings
    set value = ''
  where key = 'contact_phone'
    and value = '+92 300 123 4567';
+
+-- Qualify only the old seed-default hero subtitle (payment is now the
+-- admin's per-product choice). Hero text the owner edited themselves
+-- in Admin -> Homepage is never touched by re-running this.
+update public.site_settings
+   set value = 'Hand-finished artificial jewellery in warm champagne gold — necklaces, earrings, rings and sets designed to be worn, loved and kept. Delivered across Pakistan — Cash on Delivery or advance payment, as marked on each piece.'
+ where key = 'hero_subtitle'
+   and value = 'Hand-finished artificial jewellery in warm champagne gold — necklaces, earrings, rings and sets designed to be worn, loved and kept. Delivered across Pakistan, payable on delivery.';
 
 -- The advertised launch coupon. If it was deleted, re-running this SQL
 -- restores it; an existing row (including one the admin switched off)
@@ -677,10 +731,11 @@ where not exists (
 );
 
 -- ------------------------------------------------- stock decrement
--- Catalogue writes are admin-only under RLS, so order-time stock
--- decrements go through this one narrow SECURITY DEFINER function: it
--- can only reduce stock, only when enough stock remains, and it
--- returns false instead of ever letting stock go negative.
+-- Kept for compatibility with older clients, but NOT executable by
+-- anon/authenticated any more: stock changes only inside
+-- place_order()'s transaction (and by admins editing products).
+-- Letting the public key call decrement/release directly would let
+-- anyone drain or inflate stock outside an order.
 create or replace function public.decrement_stock(p_slug text, p_qty integer)
 returns boolean
 language plpgsql
@@ -693,22 +748,25 @@ begin
   if p_qty is null or p_qty <= 0 then
     return false;
   end if;
+  -- Unlimited-orders products always succeed and keep their stock
+  -- quantity untouched; stock-limited products deduct only when the
+  -- stock on hand covers the quantity.
   update public.products
-     set stock = stock - p_qty
+     set stock = case when unlimited_orders then stock else stock - p_qty end
    where slug = p_slug
-     and stock >= p_qty;
+     and (unlimited_orders or stock >= p_qty);
   get diagnostics updated_rows = row_count;
   return updated_rows = 1;
 end;
 $$;
 
 revoke all on function public.decrement_stock(text, integer) from public;
-grant execute on function public.decrement_stock(text, integer) to anon, authenticated;
+revoke all on function public.decrement_stock(text, integer) from anon, authenticated;
 
 -- ------------------------------------------------- release stock
--- Companion to decrement_stock: puts units back. Order placement
--- only calls this to undo a reservation when a later step of the
--- fallback path fails, so a failed order never keeps stock.
+-- Companion to decrement_stock: puts units back. Like
+-- decrement_stock it is no longer executable by anon/authenticated
+-- (see above) — public stock inflation must be impossible.
 create or replace function public.release_stock(p_slug text, p_qty integer)
 returns boolean
 language plpgsql
@@ -721,16 +779,26 @@ begin
   if p_qty is null or p_qty <= 0 then
     return false;
   end if;
+  -- Never inflate an unlimited-orders product: its stock was not
+  -- deducted, so there is nothing to put back (still report success
+  -- when the product exists).
   update public.products
      set stock = stock + p_qty
-   where slug = p_slug;
+   where slug = p_slug
+     and not unlimited_orders;
   get diagnostics updated_rows = row_count;
-  return updated_rows = 1;
+  if updated_rows = 1 then
+    return true;
+  end if;
+  return exists (
+    select 1 from public.products
+     where slug = p_slug and unlimited_orders
+  );
 end;
 $$;
 
 revoke all on function public.release_stock(text, integer) from public;
-grant execute on function public.release_stock(text, integer) to anon, authenticated;
+revoke all on function public.release_stock(text, integer) from anon, authenticated;
 
 -- ------------------------------------------------- coupon validation
 -- One shared rule set for coupon checks at the bag/checkout and inside
@@ -846,11 +914,13 @@ revoke all on function public.list_active_coupons() from public;
 grant execute on function public.list_active_coupons() to anon, authenticated;
 
 -- --------------------------------------- atomic order placement
--- place_order is the one safe way to place an order. In a SINGLE
--- transaction it locks every ordered product row, verifies that
--- live stock covers every line, prices the order from the products
--- table itself, decrements stock, and only then inserts the order
--- and its items. If any line's quantity exceeds the available
+-- place_order is the one safe way to place an order, and only for
+-- a signed-in account (ACCOUNT_REQUIRED otherwise — an order
+-- happens only after the customer has created their account). In a
+-- SINGLE transaction it locks every ordered product row, verifies
+-- that live stock covers every line, prices the order from the
+-- products table itself, decrements stock, and only then inserts
+-- the order and its items. If any line's quantity exceeds the available
 -- stock it raises INSUFFICIENT_STOCK:<available>:<product name>
 -- and the whole transaction rolls back — no order row, no order
 -- items, no stock change. Stock can never go below zero: the
@@ -888,12 +958,23 @@ declare
   v_free_above integer;
   v_order public.orders%rowtype;
   v_lines jsonb := '[]'::jsonb;
+  v_advance boolean := false;
 begin
   if p_items is null or jsonb_typeof(p_items) <> 'array' or jsonb_array_length(p_items) = 0 then
     raise exception 'EMPTY_ORDER';
   end if;
   if coalesce(p_discount, 0) < 0 or coalesce(p_delivery_fee, 0) < 0 then
     raise exception 'INVALID_TOTALS';
+  end if;
+  -- An order happens only after the customer has created their
+  -- account: the signed-in account (auth.uid()) is required, and
+  -- the order is recorded for that account. An anon caller cannot
+  -- place an order at all, and a client-supplied p_customer_id can
+  -- never place an order in someone else's name. (The EMPTY_ORDER
+  -- check above runs first so the store's installed-function probe,
+  -- which sends an empty item list, still answers as before.)
+  if auth.uid() is null then
+    raise exception 'ACCOUNT_REQUIRED';
   end if;
 
   -- Lock every ordered product first, in slug order so concurrent
@@ -913,8 +994,17 @@ begin
     if not found then
       raise exception 'ITEM_UNAVAILABLE:%', coalesce(v_item ->> 'slug', '');
     end if;
-    if v_product.stock < v_qty then
+    -- Unlimited-orders products (admin option) are exempt from the
+    -- stock limit; every other product may only be ordered up to
+    -- the stock on hand.
+    if not v_product.unlimited_orders and v_product.stock < v_qty then
       raise exception 'INSUFFICIENT_STOCK:%:%', v_product.stock, v_product.name;
+    end if;
+    -- Payment is the admin's per-product choice, read from the
+    -- locked product row itself: any advance-payment product makes
+    -- the whole order an advance-payment order.
+    if v_product.payment_option = 'advance' then
+      v_advance := true;
     end if;
     v_subtotal := v_subtotal + coalesce(v_product.sale_price, v_product.price) * v_qty;
     v_lines := v_lines || jsonb_build_object(
@@ -923,7 +1013,8 @@ begin
       'product_name', v_product.name,
       'image_key', coalesce(v_item ->> 'image_key', ''),
       'unit_price', coalesce(v_product.sale_price, v_product.price),
-      'quantity', v_qty
+      'quantity', v_qty,
+      'unlimited_orders', v_product.unlimited_orders
     );
   end loop;
 
@@ -933,7 +1024,7 @@ begin
   -- from the coupons table, never taken from p_discount.
   if coalesce(trim(p_coupon_code), '') <> '' then
     v_discount := public.coupon_discount_amount(
-      p_coupon_code, v_subtotal, p_customer_id, p_email
+      p_coupon_code, v_subtotal, auth.uid(), p_email
     );
   end if;
 
@@ -947,9 +1038,13 @@ begin
     else coalesce(v_fee_setting, 250)
   end;
 
-  -- Decrement every line while its row lock is held.
+  -- Decrement every stock-limited line while its row lock is held.
+  -- Unlimited-orders lines keep their stock quantity untouched.
   for v_item in select value from jsonb_array_elements(v_lines)
   loop
+    if coalesce((v_item ->> 'unlimited_orders')::boolean, false) then
+      continue;
+    end if;
     update public.products
        set stock = stock - (v_item ->> 'quantity')::integer
      where id = (v_item ->> 'product_id')::uuid
@@ -964,12 +1059,14 @@ begin
     city, postal_code, instructions, subtotal, discount, coupon_code,
     delivery_fee, total, payment_method, payment_status, status
   ) values (
-    p_order_number, p_customer_id, p_customer_name, p_email, p_phone,
+    p_order_number, auth.uid(), p_customer_name, p_email, p_phone,
     p_street, p_city, coalesce(p_postal_code, ''),
     coalesce(p_instructions, ''), v_subtotal, v_discount,
     nullif(upper(trim(coalesce(p_coupon_code, ''))), ''), v_delivery_fee,
     v_subtotal - v_discount + v_delivery_fee,
-    'cod', 'pay_on_delivery', 'placed'
+    case when v_advance then 'advance' else 'cod' end,
+    case when v_advance then 'advance_pending' else 'pay_on_delivery' end,
+    'placed'
   )
   returning * into v_order;
 

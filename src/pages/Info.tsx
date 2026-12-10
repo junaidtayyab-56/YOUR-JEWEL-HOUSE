@@ -70,7 +70,11 @@ const FAQS: Array<{ q: string; a: string }> = [
   },
   {
     q: "How do I pay for my order?",
-    a: "We currently offer Cash on Delivery across Pakistan — you pay in cash when your order arrives. Online payment by card and bank transfer is being connected and will be announced as soon as the payment provider is live.",
+    a: "Most pieces are Cash on Delivery across Pakistan — you pay in cash when your order arrives. Some pieces are marked Advance Payment on their product page: for those, payment is taken first, before dispatch, and we contact you after you place the order to arrange it. Online payment by card is being connected and will be announced as soon as the payment provider is live.",
+  },
+  {
+    q: "Do I need an account to place an order?",
+    a: "Yes — orders are placed with a YOUR JEWEL HOUSE account, so you can track every order from your profile. You can browse and fill your bag as a guest; at checkout you will be asked to create your account or sign in, and your bag stays saved. Once your account is made, you stay signed in on this device and will not be asked to sign in again unless you sign out.",
   },
   {
     q: "How long does delivery take?",
@@ -298,7 +302,7 @@ export function InfoPage({ page }: { page: InfoPageKey }) {
             <H3>Delivery time &amp; charges</H3>
             <p>Delivery takes 2–4 working days nationwide. A flat fee of Rs. 250 applies, and delivery is complimentary on all orders over Rs. 5,000 (after any coupon discount).</p>
             <H3>Payment on delivery</H3>
-            <p>All orders are Cash on Delivery. Please keep the exact total ready; our courier partners cannot always provide change for large notes.</p>
+            <p>Cash on Delivery orders are paid when the parcel arrives — please keep the exact total ready, as our courier partners cannot always provide change for large notes. Pieces marked Advance Payment are paid first, before dispatch; we contact you after the order is placed to arrange that payment.</p>
             <H3>Undelivered orders</H3>
             <p>If the courier cannot reach you, they will attempt delivery again the next working day. After two failed attempts the parcel returns to us and we will contact you to rearrange delivery.</p>
           </Prose>
@@ -330,7 +334,7 @@ export function InfoPage({ page }: { page: InfoPageKey }) {
             <H3>Your choices</H3>
             <p>You can update your profile and addresses at any time from My Account, and unsubscribe from the newsletter with one click in any email. To have your account data deleted, contact us and we will remove it, keeping only the order records the law requires.</p>
             <H3>Cookies &amp; local storage</H3>
-            <p>Your shopping bag and sign-in session are kept in your browser's local storage so the store works between visits. No advertising trackers are used.</p>
+            <p>Your shopping bag and sign-in session are kept in your browser's local storage so the store works between visits. On our live store we also use the Meta Pixel to measure visits and advertising performance — for example page views, product views, pieces added to your bag, checkout starts and completed orders. It may use cookies or similar identifiers set by Meta. We do not send Meta your name, email, phone number or delivery address through this pixel.</p>
           </Prose>
         </PageShell>
       );
@@ -343,7 +347,7 @@ export function InfoPage({ page }: { page: InfoPageKey }) {
             <H3>Orders</H3>
             <p>An order is confirmed when it is saved and you receive an order number. We may cancel an order that cannot be fulfilled (for example, an out-of-stock piece) and will tell you promptly.</p>
             <H3>Payment</H3>
-            <p>Cash on Delivery is available nationwide. Online payment will be offered only once a verified payment provider is connected; until then no online payment will be taken or represented as completed.</p>
+            <p>Cash on Delivery is available nationwide on pieces marked for it. Pieces marked Advance Payment are paid first, before dispatch. Online card payment will be offered only once a verified payment provider is connected; until then no online payment will be taken or represented as completed.</p>
             <H3>Intellectual property</H3>
             <p>The YOUR JEWEL HOUSE name, photography and designs belong to the brand and may not be reproduced without permission.</p>
           </Prose>

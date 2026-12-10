@@ -41,6 +41,82 @@ function storySrc(story: Story): string {
   return story.mediaUrl || img(story.mediaKey);
 }
 
+/**
+ * The picture inside a story circle (and the viewer's avatar).
+ * A video story must show its own first frame here, Instagram-style:
+ * pointing an <img> at a video file renders a broken-image icon, which
+ * looks like the story failed to load even though tapping it plays
+ * fine. So videos render as a muted <video> seeked just past the
+ * start, and any media that fails to load falls back to a champagne
+ * placeholder instead of a broken icon.
+ */
+function StoryThumb({
+  story,
+  className,
+}: {
+  story: Story;
+  className: string;
+}) {
+  const src = storySrc(story);
+  const [failedSrc, setFailedSrc] = useState<string | null>(null);
+  // If an uploaded/linked image fails, fall back to the library
+  // picture (when the story has one) before giving up.
+  const fallbackSrc =
+    story.mediaUrl && story.mediaKey ? img(story.mediaKey) : null;
+  const effectiveSrc =
+    failedSrc === src && fallbackSrc ? fallbackSrc : src;
+  const failed = failedSrc !== null && failedSrc === effectiveSrc;
+
+  if (failed || !effectiveSrc) {
+    return (
+      <span
+        aria-hidden
+        className={`flex items-center justify-center rounded-full bg-gradient-to-tr from-[#e8dcc4] via-[#f3ead8] to-[#e3cfae] text-[#a98850] ${className}`}
+      >
+        <Play size={18} />
+      </span>
+    );
+  }
+
+  if (story.mediaType === "video") {
+    return (
+      <video
+        key={effectiveSrc}
+        src={effectiveSrc}
+        muted
+        playsInline
+        preload="metadata"
+        aria-hidden
+        tabIndex={-1}
+        onLoadedMetadata={(e) => {
+          // Seek a touch into the clip so the circle shows a real
+          // frame instead of a blank/black first frame.
+          const v = e.currentTarget;
+          if (v.duration > 0.2 && v.currentTime === 0) {
+            try {
+              v.currentTime = 0.1;
+            } catch {
+              // seeking unsupported — the first frame still shows
+            }
+          }
+        }}
+        onError={() => setFailedSrc(effectiveSrc)}
+        className={`block rounded-full bg-[#f1ede5] object-cover ${className}`}
+      />
+    );
+  }
+
+  return (
+    <img
+      key={effectiveSrc}
+      src={effectiveSrc}
+      alt=""
+      onError={() => setFailedSrc(effectiveSrc)}
+      className={`block rounded-full bg-[#f1ede5] object-cover ${className}`}
+    />
+  );
+}
+
 function StoryViewer({
   stories,
   startIndex,
@@ -201,11 +277,9 @@ function StoryViewer({
             ))}
           </div>
           <div className="mt-3 flex items-center gap-3">
-            <img
-              src={src}
-              alt=""
-              className="h-9 w-9 rounded-full border border-white/70 object-cover"
-            />
+            <span className="shrink-0 rounded-full border border-white/70">
+              <StoryThumb story={story} className="h-9 w-9" />
+            </span>
             <p className="min-w-0 flex-1 truncate text-sm font-medium tracking-wide text-white">
               {story.title}
             </p>
@@ -320,18 +394,18 @@ export function StoriesSection() {
                         : "bg-gradient-to-tr from-[#c5a46d] via-[#a98850] to-[#702f43]"
                     }`}
                   >
-                    <span className="block rounded-full bg-[#faf8f4] p-[2px]">
-                      {story.mediaType === "video" && !story.mediaUrl && !story.mediaKey ? (
-                        <span className="flex h-14 w-14 items-center justify-center rounded-full bg-[#29251f] text-[#faf8f4] sm:h-16 sm:w-16">
-                          <Play size={18} />
+                    <span className="relative block rounded-full bg-[#faf8f4] p-[2px]">
+                      <StoryThumb
+                        story={story}
+                        className="h-14 w-14 transition group-hover:scale-[1.03] sm:h-16 sm:w-16"
+                      />
+                      {story.mediaType === "video" && (
+                        <span
+                          aria-hidden
+                          className="absolute bottom-0.5 right-0.5 flex h-5 w-5 items-center justify-center rounded-full bg-[#29251f]/85 text-[#faf8f4] ring-2 ring-[#faf8f4]"
+                        >
+                          <Play size={10} className="ml-px" />
                         </span>
-                      ) : (
-                        <img
-                          src={storySrc(story)}
-                          alt=""
-                          loading="lazy"
-                          className="h-14 w-14 rounded-full object-cover transition group-hover:scale-[1.03] sm:h-16 sm:w-16"
-                        />
                       )}
                     </span>
                   </span>

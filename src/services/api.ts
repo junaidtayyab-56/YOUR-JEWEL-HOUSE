@@ -31,6 +31,7 @@ import type {
   InboxMessage,
   Order,
   Product,
+  ProductImageRef,
   Review,
   SessionCustomer,
   AdminStory,
@@ -92,6 +93,12 @@ interface ProductRow {
   price: number;
   sale_price: number | null;
   stock: number;
+  // Admin "Unlimited orders" option; optional so products still load
+  // before the updated setup SQL adds the column.
+  unlimited_orders?: boolean;
+  // Admin payment choice per product ('cod' | 'advance'); optional
+  // so products still load before the updated setup SQL adds it.
+  payment_option?: string;
   is_published: boolean;
   is_featured: boolean;
   is_bestseller: boolean;
@@ -101,6 +108,7 @@ interface ProductRow {
 interface ImageRow {
   product_id: string;
   image_key: string;
+  image_url: string;
   sort_order: number;
 }
 interface ReviewRow {
@@ -151,6 +159,9 @@ interface OrderRow {
 interface OrderItemRow {
   order_id: string;
   product_id: string;
+  // Not a database column: attached from products.slug when shaping
+  // an order, for Meta Pixel content IDs.
+  product_slug?: string;
   product_name: string;
   image_key: string;
   unit_price: number;
@@ -196,6 +207,8 @@ function seedCatalog(): Catalog {
     price: p.price,
     sale_price: p.salePrice,
     stock: p.stock,
+    unlimited_orders: false,
+    payment_option: "cod",
     is_published: true,
     is_featured: Boolean(p.featured),
     is_bestseller: Boolean(p.bestseller),
@@ -206,6 +219,7 @@ function seedCatalog(): Catalog {
     p.images.map((image_key, i) => ({
       product_id: `seed-prod-${p.slug}`,
       image_key,
+      image_url: "",
       sort_order: i,
     })),
   );
@@ -240,12 +254,138 @@ async function loadCatalog(includeUnpublished = false): Promise<Catalog> {
   return catalog;
 }
 
+// Re-reads product rows from Supabase RIGHT NOW, bypassing the
+// session catalogue cache. Stock decisions (product page quantity
+// cap, cart/checkout limits) must use live stock: a cached snapshot
+// taken when the tab first loaded can show stock that has since
+// sold or been edited, letting a bag hold more than the store has.
+// Returns null when the fresh read is not possible (seed fallback /
+// unreachable), so callers can fall back to the cached catalogue —
+// placeOrder still re-checks live stock server-side either way.
+async function freshProductRows(
+  ids: string[],
+): Promise<Map<string, ProductRow> | null> {
+  if (ids.length === 0) return new Map();
+  const { data, error } = await supabase
+    .from("products")
+    .select("*")
+    .in("id", ids);
+  if (error || !data) return null;
+  return new Map(
+    (data as ProductRow[]).map((r) => [r.id, r] as const),
+  );
+}
+
+// ------------------------------------------------------------ product photos
+// A product carries 1–4 photos: library pictures (image_key), the
+// admin's own uploads (image_url pointing into the public
+// product-images storage bucket), or other https image URLs.
+
+const MAX_PRODUCT_IMAGES = 4;
+
+function productImagePathFromUrl(url: string): string | null {
+  const marker = "/product-images/";
+  const i = url.indexOf(marker);
+  if (i < 0) return null;
+  try {
+    return decodeURIComponent(url.slice(i + marker.length)) || null;
+  } catch {
+    return url.slice(i + marker.length) || null;
+  }
+}
+
+function refForImageRow(row: ImageRow): ProductImageRef {
+  if (row.image_url) {
+    return {
+      key: "",
+      url: row.image_url,
+      blobKey: productImagePathFromUrl(row.image_url),
+    };
+  }
+  return { key: row.image_key, url: "", blobKey: null };
+}
+
+function imageRefsFor(catalog: Catalog, productId: string): ProductImageRef[] {
+  return catalog.images
+    .filter((i) => i.product_id === productId)
+    .sort((a, b) => a.sort_order - b.sort_order)
+    .map(refForImageRow);
+}
+
+// Validates the admin's chosen photos for a product listing: 1 to 4
+// photos, each a library key, an uploaded file, or an https URL.
+// Accepts the legacy imageKeys list when no structured list is sent.
+function normalizeProductImageRefs(args: {
+  images?: ProductImageRef[];
+  imageKeys?: string[];
+}): ProductImageRef[] {
+  const raw: ProductImageRef[] =
+    args.images ??
+    (args.imageKeys ?? [])
+      .filter(Boolean)
+      .map((key) => ({ key, url: "", blobKey: null }));
+  const seen = new Set<string>();
+  const out: ProductImageRef[] = [];
+  for (const r of raw) {
+    const ref: ProductImageRef = {
+      key: (r.key ?? "").trim(),
+      url: (r.url ?? "").trim(),
+      blobKey: r.blobKey?.trim() ? r.blobKey.trim() : null,
+    };
+    if (!ref.key && !ref.url && !ref.blobKey) continue;
+    if (ref.blobKey && !ref.blobKey.startsWith("product-")) {
+      throw new Error("That uploaded photo could not be used. Please upload it again.");
+    }
+    if (ref.blobKey && !ref.url) {
+      ref.url = supabase.storage.from("product-images").getPublicUrl(ref.blobKey).data.publicUrl;
+    }
+    if (ref.url && !/^https:\/\//i.test(ref.url)) {
+      throw new Error("Product photo links must start with https://");
+    }
+    const dedupe = ref.blobKey ?? (ref.url || ref.key);
+    if (seen.has(dedupe)) continue;
+    seen.add(dedupe);
+    out.push(ref);
+  }
+  if (out.length === 0) {
+    throw new Error("Please add at least one product photo (you can add up to 4).");
+  }
+  if (out.length > MAX_PRODUCT_IMAGES) {
+    throw new Error("A product can have up to 4 photos. Please remove the extra photo.");
+  }
+  return out;
+}
+
+function imageRowsFor(productId: string, productName: string, refs: ProductImageRef[]) {
+  return refs.map((ref, i) => ({
+    product_id: productId,
+    image_key: ref.url ? "" : ref.key,
+    image_url: ref.url,
+    alt_text: productName,
+    sort_order: i,
+  }));
+}
+
+// Frees uploaded product photos that no product uses any more (after
+// an edit removed them or the product was deleted).
+async function freeUnusedProductImages(paths: Array<string | null>): Promise<void> {
+  const candidates = [...new Set(paths.filter(Boolean) as string[])];
+  if (candidates.length === 0) return;
+  const { data } = await supabase.from("product_images").select("image_url").limit(1000);
+  const usedUrls = ((data ?? []) as Array<{ image_url: string }>).map((r) => r.image_url ?? "");
+  const unused = candidates.filter(
+    (path) => !usedUrls.some((url) => productImagePathFromUrl(url) === path),
+  );
+  if (unused.length > 0) {
+    await supabase.storage.from("product-images").remove(unused).catch(() => undefined);
+  }
+}
+
 function shapeProduct(catalog: Catalog, row: ProductRow): Product {
   const cat = catalog.categories.find((c) => c.id === row.category_id);
-  const images = catalog.images
-    .filter((i) => i.product_id === row.id)
-    .sort((a, b) => a.sort_order - b.sort_order)
-    .map((i) => i.image_key);
+  const images = imageRefsFor(catalog, row.id)
+    .map((ref) => ref.url || ref.key)
+    .filter(Boolean);
   const revs = catalog.reviews.filter((r) => r.product_id === row.id);
   const ratingCount = revs.length;
   const ratingAvg = ratingCount
@@ -264,6 +404,8 @@ function shapeProduct(catalog: Catalog, row: ProductRow): Product {
     price: row.price,
     salePrice: row.sale_price,
     stock: row.stock,
+    unlimitedOrders: Boolean(row.unlimited_orders),
+    paymentOption: row.payment_option === "advance" ? "advance" : "cod",
     isFeatured: row.is_featured,
     isBestseller: row.is_bestseller,
     images,
@@ -279,6 +421,7 @@ function shapeAdminProduct(catalog: Catalog, row: ProductRow): AdminProduct {
     ...base,
     categoryId: num(row.category_id),
     isPublished: row.is_published,
+    imageRefs: imageRefsFor(catalog, row.id),
     updatedAt: row.updated_at,
   };
 }
@@ -402,12 +545,35 @@ function shapeOrder(row: OrderRow, items: OrderItemRow[]): Order {
       .filter((i) => i.order_id === row.id)
       .map((i) => ({
         productId: num(i.product_id),
+        productSlug: i.product_slug ?? "",
         productName: i.product_name,
         imageKey: i.image_key,
         unitPrice: i.unit_price,
         quantity: i.quantity,
       })),
   };
+}
+
+// Attach each item's catalogue slug (Meta Pixel content ID). The
+// numeric UI ids are session-registry numbers, so they must never be
+// used as advertising content IDs.
+async function withProductSlugs(items: OrderItemRow[]): Promise<OrderItemRow[]> {
+  const ids = [...new Set(items.map((i) => i.product_id))];
+  if (ids.length === 0) return items;
+  const { data } = await supabase
+    .from("products")
+    .select("id, slug")
+    .in("id", ids);
+  const slugById = new Map(
+    ((data ?? []) as Array<{ id: string; slug: string }>).map((p) => [
+      p.id,
+      p.slug,
+    ]),
+  );
+  return items.map((i) => ({
+    ...i,
+    product_slug: i.product_slug ?? slugById.get(i.product_id) ?? "",
+  }));
 }
 
 async function loadOrdersWithItems(filter?: { customerId?: string }): Promise<Order[]> {
@@ -421,7 +587,7 @@ async function loadOrdersWithItems(filter?: { customerId?: string }): Promise<Or
     .from("order_items")
     .select("*")
     .in("order_id", rows.map((r) => r.id));
-  const items = (itemData ?? []) as OrderItemRow[];
+  const items = await withProductSlugs((itemData ?? []) as OrderItemRow[]);
   return rows.map((r) => shapeOrder(r, items));
 }
 
@@ -609,6 +775,270 @@ async function shapeAdminStory(
   return { ...(await shapeStory(row)), viewCount: counts.get(row.id) ?? 0 };
 }
 
+// ------------------------------------------------------------ AI store assistant
+// The floating chat does both jobs: answers customer questions
+// (products, prices, delivery, Cash on Delivery / advance payment,
+// coupons) and suggests matching pieces. When the optional
+// `store-assistant` Edge Function is deployed with a GEMINI_API_KEY
+// secret, a real AI model answers, grounded in the live catalogue it
+// re-reads server-side. Until then (or if it is unreachable) the
+// grounded assistant below answers from the same live catalogue,
+// settings and coupons — it never invents a price, stock count or
+// policy, and replies in English or Roman Urdu to match the customer.
+
+interface AssistantCoupon {
+  code: string;
+  discountType: "percent" | "fixed";
+  discountValue: number;
+  minSubtotal: number;
+  firstOrderOnly: boolean;
+}
+
+function assistantIsRomanUrdu(text: string): boolean {
+  if (/[\u0600-\u06FF]/.test(text)) return true;
+  return /\b(kitne|kitna|kya|hai|hain|chahiye|dikhayein|dikhao|andar|mein|bataein|batao|kaun|kaisa|milega|milegi|hogi|hoga|karein|kar dein|pooch|wala|wali|sasta|sasti|mehenga|angothi|jhumka|choori|payal|haar|tohfa|rabta|wapas|toota|kala)\b/i.test(
+    text,
+  );
+}
+
+function assistantBudget(text: string): number | null {
+  const kMatch = text.match(/(\d+(?:\.\d+)?)\s*k\b/i);
+  if (kMatch) return Math.round(Number(kMatch[1]) * 1000);
+  const nums = [...text.matchAll(/(\d{1,3}(?:,\d{3})+|\d{3,6})/g)].map((m) =>
+    Number(m[1].replace(/,/g, "")),
+  );
+  const plausible = nums.filter((n) => n >= 300 && n <= 1_000_000);
+  return plausible.length ? Math.max(...plausible) : null;
+}
+
+const ASSISTANT_CATEGORIES: Array<{ slug: string; words: RegExp }> = [
+  { slug: "rings", words: /\b(ring|rings|angothi|anguthi)\b/i },
+  { slug: "earrings", words: /\b(earring|earrings|jhumka|jhumke|bali|baliyan)\b/i },
+  { slug: "necklaces", words: /\b(necklace|necklaces|haar|chain|pendant)\b/i },
+  { slug: "bangles", words: /\b(bangle|bangles|choori|chooriyan|kara)\b/i },
+  { slug: "bracelets", words: /\b(bracelet|bracelets)\b/i },
+  { slug: "anklets", words: /\b(anklet|anklets|payal|pazeb)\b/i },
+  { slug: "jewellery-sets", words: /\b(set|sets|bridal|dulhan)\b/i },
+];
+
+async function localStoreAssistant(
+  message: string,
+): Promise<{ reply: string; products: Product[] }> {
+  const [catalog, settings] = await Promise.all([loadCatalog(), loadSettings()]);
+  const published = catalog.products
+    .filter((p) => p.is_published)
+    .map((p) => shapeProduct(catalog, p));
+  const inStock = published.filter((p) => p.unlimitedOrders || p.stock > 0);
+  const urdu = assistantIsRomanUrdu(message);
+  const text = message.toLowerCase();
+  const fee = Number(settings["delivery_fee"] ?? "250") || 0;
+  const freeAbove = Number(settings["free_delivery_above"] ?? "5000") || 0;
+  const rs = (n: number) => `Rs. ${n.toLocaleString("en-PK")}`;
+  const parts: string[] = [];
+
+  const wantsDelivery =
+    /\b(delivery|shipping|charges|dispatch|pohch|kitne din|kab milega|kab milegi|deliver)\b/.test(text);
+  const wantsPayment =
+    /\b(cod|cash on delivery|payment|advance|card|online pay|pay kar|paisay|paise)\b/.test(text);
+  const wantsCoupon = /\b(coupon|discount|offer|promo|code)\b/.test(text);
+  const wantsReturns =
+    /\b(return|exchange|damaged|toota|tooti|refund|wapas|kharab)\b/.test(text);
+  const wantsCare = /\b(care|tarnish|kala|perfume|pani|saaf)\b/.test(text);
+  const wantsGift = /\b(gift|tohfa|packaging|box|surprise)\b/.test(text);
+  const wantsTrack = /\b(track|mera order|order kahan|order status)\b/.test(text);
+  const wantsAccount =
+    /\b(account|login|sign in|sign up|register|order kaise|order kese|order karna|how to order|place an order|guest)\b/.test(
+      text,
+    );
+  const wantsGold = /\b(real gold|asli sona|sona hai|gold hai|pure gold)\b/.test(text);
+  const wantsContact = /\b(contact|phone|whatsapp|email|rabta|number)\b/.test(text);
+
+  if (wantsDelivery) {
+    parts.push(
+      urdu
+        ? `Delivery charges flat ${rs(fee)} hain, aur ${rs(freeAbove)} se zyada ke orders par delivery bilkul free hai. Order 1–2 working days mein dispatch hota hai aur aam tor par 2–4 working days mein poore Pakistan mein pohch jata hai.`
+        : `Delivery is a flat ${rs(fee)}, and complimentary on orders over ${rs(freeAbove)}. Orders dispatch within 1–2 working days and typically arrive in 2–4 working days nationwide.`,
+    );
+  }
+  if (wantsPayment) {
+    const advanceCount = published.filter((p) => p.paymentOption === "advance").length;
+    parts.push(
+      urdu
+        ? `Zyada tar pieces par Cash on Delivery hai — payment order milne par cash mein dein.${advanceCount > 0 ? " Kuch pieces Advance Payment par hain (product page par saaf likha hota hai): un ki payment dispatch se pehle hoti hai, aur agar bag mein aik bhi advance piece ho to poora order advance-payment banta hai." : ""} Online card payment abhi connect nahi hui.`
+        : `Most pieces are Cash on Delivery — you pay in cash when your order arrives.${advanceCount > 0 ? " Some pieces are marked Advance Payment on their product page: those are paid first, before dispatch, and if your bag contains any advance piece the whole order is advance payment." : ""} Online card payment is not connected yet.`,
+    );
+  }
+  if (wantsCoupon) {
+    let coupons: AssistantCoupon[] = [];
+    try {
+      const rpc = await supabase.rpc("list_active_coupons");
+      const data =
+        !rpc.error && Array.isArray(rpc.data)
+          ? rpc.data
+          : (await supabase.from("coupons").select("*").eq("is_active", true)).data;
+      coupons = ((data ?? []) as CouponRow[])
+        .filter((c) => !c.expires_at || new Date(c.expires_at).getTime() > Date.now())
+        .map((c) => ({
+          code: c.code,
+          discountType: c.discount_type === "fixed" ? "fixed" : "percent",
+          discountValue: Number(c.discount_value),
+          minSubtotal: c.min_subtotal,
+          firstOrderOnly: Boolean(c.first_order_only),
+        }));
+    } catch {
+      coupons = [];
+    }
+    if (coupons.length) {
+      const list = coupons
+        .map(
+          (c) =>
+            `${c.code} (${c.discountType === "percent" ? `${c.discountValue}% off` : `${rs(c.discountValue)} off`}${c.minSubtotal > 0 ? `, ${rs(c.minSubtotal)} se zyada ke order par` : ""}${c.firstOrderOnly ? ", first order only" : ""})`,
+        )
+        .join("; ");
+      parts.push(
+        urdu
+          ? `Abhi ye offers chal rahe hain: ${list}. Code bag ya checkout par likhein, discount order se pehle lag jayega.`
+          : `Current offers: ${list}. Enter the code in your bag or at checkout and the discount applies before you place the order.`,
+      );
+    } else {
+      parts.push(
+        urdu
+          ? "Abhi koi coupon active nahi hai. Jab offer aayega to bag aur checkout page par nazar aa jayega."
+          : "No coupon is active right now. When an offer runs, it appears on the bag and checkout pages.",
+      );
+    }
+  }
+  if (wantsReturns) {
+    parts.push(
+      urdu
+        ? "Agar piece damaged pohche to delivery ke 48 ghanton ke andar photo ke saath bata dein — hum piece replace kar dein ge ya refund, jo aap chahein."
+        : "If a piece arrives damaged, tell us within 48 hours of delivery with a photo and we will replace it or refund you — whichever you prefer.",
+    );
+  }
+  if (wantsCare) {
+    parts.push(
+      urdu
+        ? "Pieces ko khushk rakhein, perfume aur pani se bachayein, aur saath mile pouch mein store karein — anti-tarnish finish apni chamak barqarar rakhegi."
+        : "Keep pieces dry and away from perfume and water, and store them in the pouch provided — the anti-tarnish finish keeps its glow.",
+    );
+  }
+  if (wantsGift) {
+    parts.push(
+      urdu
+        ? "Har order gift-ready box aur care pouch ke saath aata hai, bina kisi extra charge ke. Surprise hai to checkout par delivery instructions mein likh dein."
+        : "Every order arrives in a gift-ready box with a care pouch at no extra charge. Add delivery instructions at checkout if it is a surprise.",
+    );
+  }
+  if (wantsTrack) {
+    parts.push(
+      urdu
+        ? "Apna order track karne ke liye Track My Order page par order number aur checkout wala email ya phone likhein — wahan Pending se Delivered tak ki halat nazar aayegi."
+        : "Use Track My Order with your order number plus the email or phone used at checkout to see your order from Pending to Delivered.",
+    );
+  }
+  if (wantsAccount) {
+    parts.push(
+      urdu
+        ? "Order karne ke liye YOUR JEWEL HOUSE ka account chahiye. Bag mein pieces daal lein, checkout par apna account bana lein ya sign in kar lein — bag save rehta hai. Aik dafa account ban jaye to aap is device par signed in rehte hain, dobara login nahi karna parta."
+        : "Placing an order needs a YOUR JEWEL HOUSE account. Fill your bag as a guest, then at checkout create your account or sign in — your bag stays saved. Once your account is made you stay signed in on this device, so you will not be asked to sign in again.",
+    );
+  }
+  if (wantsGold) {
+    parts.push(
+      urdu
+        ? "Nahi, hamari jewellery premium artificial hai — gold-plated alloy anti-tarnish finish ke saath, jo fine jewellery jaisi lagti hai honest price par. Har product page par exact material likha hota hai."
+        : "No — our jewellery is premium artificial: gold-plated alloy with an anti-tarnish finish, made to look like fine jewellery at an honest price. Every product page states the exact material.",
+    );
+  }
+  if (wantsContact) {
+    const email = settings["contact_email"] || "";
+    const phone = settings["contact_phone"] || "";
+    const bits = [
+      email ? `email ${email}` : "",
+      phone && phone !== "+92 300 123 4567" ? `phone/WhatsApp ${phone}` : "",
+    ].filter(Boolean);
+    parts.push(
+      urdu
+        ? bits.length
+          ? `Aap hum se ${bits.join(" ya ")} par rabta kar sakte hain, ya Contact page se message bhej dein — hum aik working day mein jawab dete hain.`
+          : "Contact page se message bhej dein — hum aik working day mein jawab dete hain."
+        : bits.length
+          ? `You can reach us at ${bits.join(" or ")}, or message us from the Contact page — we reply within one working day.`
+          : "Message us from the Contact page — we reply within one working day.",
+    );
+  }
+
+  // Product suggestions: category, budget, best sellers, sale, or a
+  // general "suggest / dikhayein" ask.
+  const category = ASSISTANT_CATEGORIES.find((c) => c.words.test(text));
+  const budget = assistantBudget(message);
+  const wantsBest = /\b(best|popular|bestseller|best seller|top)\b/.test(text);
+  const wantsSale = /\b(sale|discount wale|saste|sasta|cheap|kam price)\b/.test(text);
+  const wantsSuggest =
+    /\b(suggest|recommend|dikhayein|dikhao|show|chahiye|lena hai|buy|kharid)\b/.test(text);
+  const nameHit = inStock.filter((p) =>
+    p.name
+      .toLowerCase()
+      .split(/[^a-z0-9]+/)
+      .some((w) => w.length > 3 && text.includes(w)),
+  );
+  const wantsProducts = Boolean(
+    category || budget || wantsBest || wantsSale || wantsSuggest || nameHit.length,
+  );
+
+  let suggested: Product[] = [];
+  if (wantsProducts) {
+    let pool = inStock;
+    if (category) pool = pool.filter((p) => p.categorySlug === category.slug);
+    if (budget) pool = pool.filter((p) => (p.salePrice ?? p.price) <= budget);
+    if (wantsSale) {
+      const onSale = pool.filter((p) => p.salePrice != null);
+      if (onSale.length) pool = onSale;
+    }
+    if (nameHit.length && !category && !budget) pool = nameHit;
+    const price = (p: Product) => p.salePrice ?? p.price;
+    pool = [...pool].sort((a, b) => {
+      if (wantsBest) {
+        return (
+          Number(b.isBestseller) - Number(a.isBestseller) ||
+          b.ratingCount - a.ratingCount ||
+          price(a) - price(b)
+        );
+      }
+      return (
+        Number(b.isBestseller) - Number(a.isBestseller) || price(a) - price(b)
+      );
+    });
+    suggested = pool.slice(0, 4);
+    if (suggested.length) {
+      const names = suggested
+        .map((p) => `${p.name} (${rs(price(p))})`)
+        .join(", ");
+      parts.push(
+        urdu
+          ? `Aap ke liye ye pieces suggest karti hoon: ${names}. Neeche in ki photos aur prices hain — View par details dekhein ya seedha Add to Bag karein.`
+          : `Here are pieces I suggest for you: ${names}. Their photos and prices are below — tap View for details or Add to Bag.`,
+      );
+    } else {
+      parts.push(
+        urdu
+          ? "Is budget/category mein abhi koi piece in stock nahi hai. Thoda budget barha kar ya doosri category bata kar poochein, main qareebi options dikha dungi."
+          : "Nothing in stock matches that budget/category right now. Try a slightly higher budget or another category and I will show the closest options.",
+      );
+    }
+  }
+
+  if (!parts.length) {
+    parts.push(
+      urdu
+        ? "Main products, prices, delivery, Cash on Delivery aur coupons ke sawalon mein madad kar sakti hoon, aur pieces bhi suggest kar sakti hoon. Misal: “Rs. 2,000 ke andar ring suggest karein” ya “delivery charges kitne hain?”"
+        : "I can help with products, prices, delivery, Cash on Delivery and coupons — and suggest pieces too. Try “suggest a ring under Rs. 2,000” or “what are the delivery charges?”",
+    );
+  }
+
+  return { reply: parts.join("\n\n"), products: suggested };
+}
+
 export const api = {
   // ---------------------------------------------------------- catalogue
 
@@ -622,7 +1052,11 @@ export const api = {
     const pick = (rows: ProductRow[]) =>
       rows.map((r) => bySlug.get(r.slug)).filter((p): p is Product => Boolean(p));
     const inStockFirst = (rows: ProductRow[]) =>
-      [...rows].sort((a, b) => Number(b.stock > 0) - Number(a.stock > 0));
+      [...rows].sort(
+        (a, b) =>
+          Number(Boolean(b.unlimited_orders) || b.stock > 0) -
+          Number(Boolean(a.unlimited_orders) || a.stock > 0),
+      );
     const newest = inStockFirst(
       [...published].sort(
         (a, b) => new Date(b.created_at).getTime() - new Date(a.created_at).getTime(),
@@ -682,7 +1116,8 @@ export const api = {
       });
     }
     if (args.maxPrice != null) shaped = shaped.filter((p) => (p.salePrice ?? p.price) <= args.maxPrice!);
-    if (args.inStockOnly) shaped = shaped.filter((p) => p.stock > 0);
+    if (args.inStockOnly)
+      shaped = shaped.filter((p) => p.unlimitedOrders || p.stock > 0);
     const effective = (p: Product) => p.salePrice ?? p.price;
     switch (args.sort) {
       case "price-asc":
@@ -700,15 +1135,25 @@ export const api = {
     shaped.sort((a, b) => {
       const rel = (relevance.get(b.id) ?? 0) - (relevance.get(a.id) ?? 0);
       if (rel !== 0) return rel;
-      return Number(b.stock > 0) - Number(a.stock > 0);
+      return (
+        Number(b.unlimitedOrders || b.stock > 0) -
+        Number(a.unlimitedOrders || a.stock > 0)
+      );
     });
     return { products: shaped.slice(0, args.limit ?? 24), priceCeiling: ceiling };
   },
 
   async getProduct(args: { slug: string }): Promise<ApiResponses["getProduct"]> {
     const catalog = await loadCatalog();
-    const row = catalog.products.find((p) => p.slug === args.slug && p.is_published);
-    if (!row) throw new Error("Product not found.");
+    const cached = catalog.products.find((p) => p.slug === args.slug && p.is_published);
+    if (!cached) throw new Error("Product not found.");
+    // The quantity cap on this page must use LIVE stock, not the
+    // session-cached catalogue snapshot.
+    const fresh = catalog.fromSeed
+      ? null
+      : await freshProductRows([cached.id]);
+    const row = fresh?.get(cached.id) ?? cached;
+    if (!row.is_published) throw new Error("Product not found.");
     const product = shapeProduct(catalog, row);
     const reviews: Review[] = catalog.reviews
       .filter((r) => r.product_id === row.id)
@@ -722,7 +1167,11 @@ export const api = {
       }));
     const related = catalog.products
       .filter((p) => p.category_id === row.category_id && p.id !== row.id && p.is_published)
-      .sort((a, b) => Number(b.stock > 0) - Number(a.stock > 0))
+      .sort(
+        (a, b) =>
+          Number(Boolean(b.unlimited_orders) || b.stock > 0) -
+          Number(Boolean(a.unlimited_orders) || a.stock > 0),
+      )
       .slice(0, 4)
       .map((p) => shapeProduct(catalog, p));
     return { product, reviews, related };
@@ -732,9 +1181,18 @@ export const api = {
     if (args.ids.length === 0) return { products: [] };
     const catalog = await loadCatalog();
     const wanted = new Set(args.ids);
+    const cachedRows = catalog.products.filter(
+      (p) => p.is_published && wanted.has(num(p.id)),
+    );
+    // Cart and checkout limits must use LIVE stock: re-read these
+    // products now instead of trusting the session catalogue cache.
+    const fresh = catalog.fromSeed
+      ? null
+      : await freshProductRows(cachedRows.map((p) => p.id));
     return {
-      products: catalog.products
-        .filter((p) => p.is_published && wanted.has(num(p.id)))
+      products: cachedRows
+        .map((p) => fresh?.get(p.id) ?? p)
+        .filter((p) => p.is_published)
         .map((p) => shapeProduct(catalog, p)),
     };
   },
@@ -761,7 +1219,7 @@ export const api = {
       });
       if (signIn.error || !signIn.data.session) {
         throw new Error(
-          "Account created — please confirm your email from your inbox, then sign in.",
+          "Account created — please confirm your email from your inbox. The confirmation link signs you in, and you stay signed in on this device.",
         );
       }
       session = signIn.data.session;
@@ -1028,6 +1486,45 @@ export const api = {
     };
   },
 
+
+  async askStoreAssistant(args: {
+    message: string;
+    history?: Array<{ role: "user" | "assistant"; content: string }>;
+  }): Promise<ApiResponses["askStoreAssistant"]> {
+    // Real AI first: the optional store-assistant Edge Function (with a
+    // GEMINI_API_KEY secret) answers from the live catalogue. If it is
+    // not deployed or unreachable, the grounded local assistant answers
+    // from the same live data — the chat never breaks.
+    try {
+      const invoke = supabase.functions.invoke("store-assistant", {
+        body: { message: args.message, history: args.history ?? [] },
+      });
+      const timeout = new Promise<never>((_, reject) =>
+        setTimeout(() => reject(new Error("assistant timeout")), 15000),
+      );
+      const { data, error } = await Promise.race([invoke, timeout]);
+      if (!error && data && typeof data.reply === "string" && data.reply.trim()) {
+        const slugs: string[] = Array.isArray(data.productSlugs)
+          ? data.productSlugs.filter((x: unknown) => typeof x === "string")
+          : [];
+        const catalog = await loadCatalog();
+        const bySlug = new Map(
+          catalog.products
+            .filter((p) => p.is_published)
+            .map((p) => [p.slug, shapeProduct(catalog, p)] as const),
+        );
+        const products = slugs
+          .map((slug) => bySlug.get(slug))
+          .filter((p): p is Product => Boolean(p))
+          .slice(0, 4);
+        return { reply: data.reply.trim(), products };
+      }
+    } catch {
+      // Fall through to the grounded local assistant.
+    }
+    return localStoreAssistant(args.message);
+  },
+
   async validateCoupon(args: { code: string; subtotal: number; token?: string; email?: string }): Promise<ApiResponses["validateCoupon"]> {
     const { discount, coupon } = await couponDiscount(args.code, args.subtotal, { email: args.email });
     const settings = await loadSettings();
@@ -1050,7 +1547,7 @@ export const api = {
     postalCode?: string;
     instructions?: string;
     couponCode?: string;
-    paymentMethod?: "cod" | "online";
+    paymentMethod?: "cod" | "online" | "advance";
   }): Promise<ApiResponses["placeOrder"]> {
     if (args.paymentMethod === "online") {
       throw new Error(
@@ -1063,7 +1560,16 @@ export const api = {
         "Checkout needs the Supabase tables first. Please run supabase/setup.sql once in the Supabase SQL Editor (see the Supabase Setup page), then try again.",
       );
     }
+    // An order happens only after the customer has created their
+    // account: no signed-in account, no order — refused here before
+    // anything is checked or saved, and again inside Supabase's
+    // place_order (which requires the signed-in account itself).
     const me = await currentProfile();
+    if (!me) {
+      throw new Error(
+        "Please create your account or sign in to place an order.",
+      );
+    }
     // Merge duplicate lines for the same product before any stock
     // check, so two lines of 3 can never slip past a stock of 5.
     const mergedQty = new Map<number, number>();
@@ -1090,13 +1596,18 @@ export const api = {
     for (const item of mergedItems) {
       const row = freshById.get(uuid(item.productId));
       if (!row || !row.is_published) throw new Error("One of the items in your bag is no longer available.");
-      if (row.stock < item.quantity) {
+      if (!row.unlimited_orders && row.stock < item.quantity) {
         throw new Error(`Only ${row.stock} × ${row.name} left in stock. Please adjust your bag.`);
       }
       const unitPrice = row.sale_price ?? row.price;
       subtotal += unitPrice * item.quantity;
       lines.push({ row, quantity: item.quantity, unitPrice });
     }
+    // Payment is the admin's per-product choice, derived from the
+    // fresh product rows (never trusted from the client): any
+    // advance-payment product makes the whole order advance payment.
+    // place_order derives the same rule inside Supabase.
+    const advanceRequired = lines.some((l) => l.row.payment_option === "advance");
     let discount = 0;
     let appliedCoupon: string | null = null;
     if (args.couponCode) {
@@ -1108,10 +1619,12 @@ export const api = {
     const deliveryFee = deliveryFor(settings, subtotal - discount);
     const total = subtotal - discount + deliveryFee;
     const orderNumber = `YJH-${Date.now().toString(36).toUpperCase()}`;
-    const imageKeyFor = (row: ProductRow): string =>
-      catalog.images
+    const imageKeyFor = (row: ProductRow): string => {
+      const first = catalog.images
         .filter((i) => i.product_id === row.id)
-        .sort((a, b) => a.sort_order - b.sort_order)[0]?.image_key ?? "";
+        .sort((a, b) => a.sort_order - b.sort_order)[0];
+      return first ? first.image_url || first.image_key : "";
+    };
 
     // Place the order through the atomic place_order function in
     // Supabase: it locks the product rows, re-checks every line
@@ -1124,7 +1637,7 @@ export const api = {
     // order above stock could be saved in Supabase as PLACED.)
     const { data: rpcData, error: rpcError } = await supabase.rpc("place_order", {
       p_order_number: orderNumber,
-      p_customer_id: me?.userId ?? null,
+      p_customer_id: me.userId,
       p_customer_name: args.fullName,
       p_email: args.email,
       p_phone: args.phone,
@@ -1152,9 +1665,11 @@ export const api = {
           quantity: number;
         }>;
       };
+      const slugByProductId = new Map(lines.map((l) => [l.row.id, l.row.slug]));
       const itemRows: OrderItemRow[] = result.items.map((i) => ({
         order_id: result.order.id,
         product_id: i.product_id,
+        product_slug: slugByProductId.get(i.product_id) ?? "",
         product_name: i.product_name,
         image_key: i.image_key,
         unit_price: i.unit_price,
@@ -1166,6 +1681,12 @@ export const api = {
       return { order: shaped };
     }
     const rpcMessage = rpcError?.message ?? "";
+    if (rpcMessage.includes("ACCOUNT_REQUIRED")) {
+      // Supabase itself refused: orders need the signed-in account.
+      throw new Error(
+        "Please create your account or sign in to place an order.",
+      );
+    }
     if (rpcMessage.includes("INSUFFICIENT_STOCK:")) {
       // Refused by Supabase itself — nothing was saved.
       const rest = rpcMessage.slice(rpcMessage.indexOf("INSUFFICIENT_STOCK:") + "INSUFFICIENT_STOCK:".length);
@@ -1209,6 +1730,8 @@ export const api = {
     let failedLine: (typeof lines)[number] | null = null;
     if (canReserve) {
       for (const l of lines) {
+        // Unlimited-orders products never reserve or deduct stock.
+        if (l.row.unlimited_orders) continue;
         const r = await supabase.rpc("decrement_stock", { p_slug: l.row.slug, p_qty: l.quantity });
         if (!r.error && r.data === true) {
           reserved.push(l);
@@ -1237,7 +1760,7 @@ export const api = {
       .from("orders")
       .insert({
         order_number: orderNumber,
-        customer_id: me?.userId ?? null,
+        customer_id: me.userId,
         customer_name: args.fullName,
         email: args.email,
         phone: args.phone,
@@ -1250,8 +1773,8 @@ export const api = {
         coupon_code: appliedCoupon,
         delivery_fee: deliveryFee,
         total,
-        payment_method: "cod",
-        payment_status: "pay_on_delivery",
+        payment_method: advanceRequired ? "advance" : "cod",
+        payment_status: advanceRequired ? "advance_pending" : "pay_on_delivery",
         status: "placed",
       })
       .select("*")
@@ -1276,7 +1799,14 @@ export const api = {
       throw new Error(`Your order could not be completed: ${itemsInsert.error.message}`);
     }
     invalidateCatalog();
-    const shaped = shapeOrder(orderRow, itemRows as OrderItemRow[]);
+    const slugByProductId = new Map(lines.map((l) => [l.row.id, l.row.slug]));
+    const shaped = shapeOrder(
+      orderRow,
+      (itemRows as OrderItemRow[]).map((i) => ({
+        ...i,
+        product_slug: slugByProductId.get(i.product_id) ?? "",
+      })),
+    );
     rememberOrder(shaped);
     return { order: shaped };
   },
@@ -1301,7 +1831,12 @@ export const api = {
       .from("order_items")
       .select("*")
       .eq("order_id", row.id);
-    return { order: shapeOrder(row, (itemData ?? []) as OrderItemRow[]) };
+    return {
+      order: shapeOrder(
+        row,
+        await withProductSlugs((itemData ?? []) as OrderItemRow[]),
+      ),
+    };
   },
 
   async trackOrder(args: { orderNumber: string; contact: string }): Promise<ApiResponses["trackOrder"]> {
@@ -1327,7 +1862,9 @@ export const api = {
       unit_price: i.unit_price,
       quantity: i.quantity,
     }));
-    return { order: shapeOrder(result.order, itemRows) };
+    return {
+      order: shapeOrder(result.order, await withProductSlugs(itemRows)),
+    };
   },
 
   // ---------------------------------------------------------- reviews, newsletter, contact
@@ -1563,7 +2100,7 @@ export const api = {
       const pid = prodIdBySlug.get(p.slug);
       if (!pid) continue;
       p.images.forEach((image_key, i) => {
-        imgRows.push({ product_id: pid, image_key, alt_text: p.name, sort_order: i });
+        imgRows.push({ product_id: pid, image_key, image_url: "", alt_text: p.name, sort_order: i });
       });
     }
     if (imgRows.length > 0) {
@@ -1699,8 +2236,12 @@ export const api = {
     const adminProducts = catalog.products
       .map((p) => shapeAdminProduct(catalog, p))
       .sort((a, b) => a.stock - b.stock);
-    const lowStock = adminProducts.filter((p) => p.stock > 0 && p.stock <= 5);
-    const outOfStock = adminProducts.filter((p) => p.stock <= 0);
+    const lowStock = adminProducts.filter(
+      (p) => !p.unlimitedOrders && p.stock > 0 && p.stock <= 5,
+    );
+    const outOfStock = adminProducts.filter(
+      (p) => !p.unlimitedOrders && p.stock <= 0,
+    );
     const days: DashboardData["revenueByDay"] = [];
     const now = new Date();
     for (let i = 13; i >= 0; i--) {
@@ -1803,13 +2344,17 @@ export const api = {
     price: number;
     salePrice?: number | null;
     stock?: number;
+    unlimitedOrders?: boolean;
+    paymentOption?: "cod" | "advance";
     isPublished?: boolean;
     isFeatured?: boolean;
     isBestseller?: boolean;
+    images?: ProductImageRef[];
     imageKeys?: string[];
     specifications?: Record<string, string>;
   }): Promise<ApiResponses["adminCreateProduct"]> {
     await requireAdminProfile();
+    const imageRefs = normalizeProductImageRefs(args);
     const catalog = await loadCatalog(true);
     let slug = args.slug ? slugify(args.slug) : slugify(args.name);
     if (catalog.products.some((p) => p.slug === slug)) slug = `${slug}-${Date.now().toString(36)}`;
@@ -1826,20 +2371,27 @@ export const api = {
         price: args.price,
         sale_price: args.salePrice ?? null,
         stock: args.stock ?? 0,
+        unlimited_orders: args.unlimitedOrders ?? false,
+        payment_option: args.paymentOption ?? "cod",
         is_published: args.isPublished ?? true,
         is_featured: args.isFeatured ?? false,
         is_bestseller: args.isBestseller ?? false,
       })
       .select("*")
       .single();
-    if (error || !data) throw new Error(error?.message ?? "Could not create the product.");
-    const row = data as ProductRow;
-    const keys = args.imageKeys ?? [];
-    if (keys.length > 0) {
-      await supabase.from("product_images").insert(
-        keys.map((image_key, i) => ({ product_id: row.id, image_key, alt_text: args.name, sort_order: i })),
-      );
+    if (error || !data) {
+      if (/unlimited_orders|payment_option|schema cache/i.test(error?.message ?? "")) {
+        throw new Error(
+          "The Unlimited orders / payment option is not installed in Supabase yet — run the updated supabase/setup.sql once in the Supabase SQL Editor, then save the product again.",
+        );
+      }
+      throw new Error(error?.message ?? "Could not create the product.");
     }
+    const row = data as ProductRow;
+    const { error: imgError } = await supabase
+      .from("product_images")
+      .insert(imageRowsFor(row.id, args.name, imageRefs));
+    if (imgError) throw new Error(imgError.message);
     invalidateCatalog();
     const fresh = await loadCatalog(true);
     return { product: shapeAdminProduct(fresh, row) };
@@ -1857,14 +2409,27 @@ export const api = {
     price: number;
     salePrice?: number | null;
     stock?: number;
+    unlimitedOrders?: boolean;
+    paymentOption?: "cod" | "advance";
     isPublished?: boolean;
     isFeatured?: boolean;
     isBestseller?: boolean;
+    images?: ProductImageRef[];
     imageKeys?: string[];
     specifications?: Record<string, string>;
   }): Promise<ApiResponses["adminUpdateProduct"]> {
     await requireAdminProfile();
     const productUuid = uuid(args.id);
+    const imageRefs =
+      args.images !== undefined || args.imageKeys !== undefined
+        ? normalizeProductImageRefs(args)
+        : null;
+    const { data: oldImageRows } = imageRefs
+      ? await supabase
+          .from("product_images")
+          .select("image_url")
+          .eq("product_id", productUuid)
+      : { data: null };
     const { data, error } = await supabase
       .from("products")
       .update({
@@ -1878,6 +2443,8 @@ export const api = {
         price: args.price,
         sale_price: args.salePrice ?? null,
         stock: args.stock ?? 0,
+        unlimited_orders: args.unlimitedOrders ?? false,
+        payment_option: args.paymentOption ?? "cod",
         is_published: args.isPublished ?? true,
         is_featured: args.isFeatured ?? false,
         is_bestseller: args.isBestseller ?? false,
@@ -1885,16 +2452,25 @@ export const api = {
       .eq("id", productUuid)
       .select("*")
       .single();
-    if (error || !data) throw new Error(error?.message ?? "Could not update the product.");
-    if (args.imageKeys) {
-      await supabase.from("product_images").delete().eq("product_id", productUuid);
-      if (args.imageKeys.length > 0) {
-        await supabase.from("product_images").insert(
-          args.imageKeys.map((image_key, i) => ({
-            product_id: productUuid, image_key, alt_text: args.name, sort_order: i,
-          })),
+    if (error || !data) {
+      if (/unlimited_orders|payment_option|schema cache/i.test(error?.message ?? "")) {
+        throw new Error(
+          "The Unlimited orders / payment option is not installed in Supabase yet — run the updated supabase/setup.sql once in the Supabase SQL Editor, then save the product again.",
         );
       }
+      throw new Error(error?.message ?? "Could not update the product.");
+    }
+    if (imageRefs) {
+      await supabase.from("product_images").delete().eq("product_id", productUuid);
+      const { error: imgError } = await supabase
+        .from("product_images")
+        .insert(imageRowsFor(productUuid, args.name, imageRefs));
+      if (imgError) throw new Error(imgError.message);
+      await freeUnusedProductImages(
+        ((oldImageRows ?? []) as Array<{ image_url: string }>).map((r) =>
+          productImagePathFromUrl(r.image_url ?? ""),
+        ),
+      );
     }
     invalidateCatalog();
     const fresh = await loadCatalog(true);
@@ -1923,8 +2499,17 @@ export const api = {
       invalidateCatalog();
       return { ok: true as const, unpublishedOnly: true };
     }
+    const { data: oldImageRows } = await supabase
+      .from("product_images")
+      .select("image_url")
+      .eq("product_id", productUuid);
     const { error } = await supabase.from("products").delete().eq("id", productUuid);
     if (error) throw new Error(error.message);
+    await freeUnusedProductImages(
+      ((oldImageRows ?? []) as Array<{ image_url: string }>).map((r) =>
+        productImagePathFromUrl(r.image_url ?? ""),
+      ),
+    );
     invalidateCatalog();
     return { ok: true as const, unpublishedOnly: false };
   },
@@ -2067,7 +2652,9 @@ export const api = {
       const catalog = await loadCatalog(true);
       for (const it of (items ?? []) as OrderItemRow[]) {
         const prod = catalog.products.find((p) => p.id === it.product_id);
-        if (prod) {
+        // Unlimited-orders products were never deducted, so a
+        // cancellation must not inflate their stock quantity.
+        if (prod && !prod.unlimited_orders) {
           await supabase.from("products").update({ stock: prod.stock + it.quantity }).eq("id", prod.id);
         }
       }
@@ -2111,7 +2698,12 @@ export const api = {
       .from("order_items")
       .select("*")
       .eq("order_id", orderUuid);
-    return { order: shapeOrder(data as OrderRow, (itemData ?? []) as OrderItemRow[]) };
+    return {
+      order: shapeOrder(
+        data as OrderRow,
+        await withProductSlugs((itemData ?? []) as OrderItemRow[]),
+      ),
+    };
   },
 
   async adminListCustomers(args: {
@@ -2571,6 +3163,41 @@ export const api = {
     };
   },
 
+  // Uploads one of the admin's own product photos to the public
+  // product-images bucket (admin-only writes under the storage RLS
+  // policies in setup.sql). A product can carry 1 to 4 photos; the
+  // listing form collects them and adminCreate/UpdateProduct saves
+  // them as product_images rows.
+  async adminUploadProductImage(args: {
+    token: string;
+    dataBase64: string;
+    mimeType: string;
+  }): Promise<ApiResponses["adminUploadProductImage"]> {
+    void args.token;
+    await requireAdminProfile();
+    const allowedTypes: Record<string, string> = {
+      "image/jpeg": "jpg",
+      "image/png": "png",
+      "image/webp": "webp",
+      "image/gif": "gif",
+    };
+    const ext = allowedTypes[args.mimeType.toLowerCase()];
+    if (!ext) {
+      throw new Error("Please choose a JPG, PNG or WebP photo for the product.");
+    }
+    const bytes = Uint8Array.from(atob(args.dataBase64), (c) => c.charCodeAt(0));
+    if (bytes.length > 5_200_000) {
+      throw new Error("That photo is larger than 5 MB. Please choose a smaller photo.");
+    }
+    const path = `product-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}.${ext}`;
+    const { error: uploadError } = await supabase.storage
+      .from("product-images")
+      .upload(path, bytes, { contentType: args.mimeType, upsert: false });
+    if (uploadError) throw new Error(uploadError.message);
+    const url = supabase.storage.from("product-images").getPublicUrl(path).data.publicUrl;
+    return { url, blobKey: path };
+  },
+
   // Uploads the admin's own photo to the public brand-assets bucket
   // (admin-only writes under the storage RLS policies in setup.sql)
   // and applies it as the homepage hero picture straight away. The
@@ -2665,6 +3292,7 @@ export interface ApiResponses {
       firstOrderOnly: boolean;
     }>;
   };
+  askStoreAssistant: { reply: string; products: Product[] };
   validateCoupon: { code: string; description: string; discount: number; deliveryFee: number };
   placeOrder: { order: Order };
   listMyOrders: { orders: Order[] };
@@ -2718,6 +3346,7 @@ export interface ApiResponses {
   };
   adminSendTestNotification: { sent: boolean; message: string };
   adminUploadHeroImage: { url: string; blobKey: string };
+  adminUploadProductImage: { url: string; blobKey: string };
   seedCatalog: { seeded: boolean; products: number };
 }
 

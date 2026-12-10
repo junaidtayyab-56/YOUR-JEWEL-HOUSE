@@ -10,6 +10,8 @@ import { useEffect, useRef } from "react";
 import { useLocation, useNavigate } from "react-router-dom";
 import { CheckCircle2 } from "lucide-react";
 import { Footer, Header } from "./components";
+import { StoreAssistant } from "./Assistant";
+import { trackMetaPageView } from "./metaPixel";
 import { StoreProvider, useStore, type AdminSection, type Route } from "./context/store";
 import { HomePage } from "./pages/Home";
 import { ProductPage, ShopPage } from "./pages/Shop";
@@ -156,6 +158,28 @@ function RouteSync() {
   // explicit first-sync rule removes the race: on first load the URL
   // always wins.
   const syncedJson = useRef<string | null>(null);
+  const lastPageViewKey = useRef<string | null>(null);
+
+  // Meta Pixel PageView for the first storefront page and every URL
+  // change after it. Owner-only screens (Admin, setup/deploy) and the
+  // password-reset screen (its URL can carry a recovery token) are
+  // never counted as customer page views.
+  useEffect(() => {
+    const excluded =
+      location.pathname === "/admin" ||
+      location.pathname.startsWith("/admin/") ||
+      location.pathname === "/supabase-setup" ||
+      location.pathname === "/deploy" ||
+      location.pathname === "/reset-password";
+    if (excluded) {
+      lastPageViewKey.current = null;
+      return;
+    }
+    const key = location.pathname + location.search;
+    if (lastPageViewKey.current === key) return;
+    lastPageViewKey.current = key;
+    trackMetaPageView();
+  }, [location.pathname, location.search]);
 
   useEffect(() => {
     const parsed = pathToRoute(location.pathname, location.search);
@@ -209,6 +233,8 @@ function Shell() {
     return (
       <div className="bg-[#faf8f4] text-[#29251f]">
         <AdminShell section={route.section} />
+        {/* AI agent — bottom-right, same as the storefront. */}
+        <StoreAssistant />
         <Toast />
       </div>
     );
@@ -219,6 +245,8 @@ function Shell() {
         <div className="flex-1">
           <AdminLoginPage />
         </div>
+        {/* AI agent — bottom-right, same as the storefront. */}
+        <StoreAssistant />
         <Toast />
       </div>
     );
@@ -253,6 +281,7 @@ function Shell() {
         {route.name === "info" && <InfoPage page={route.page} />}
       </div>
       <Footer />
+      <StoreAssistant />
       <Toast />
     </div>
   );

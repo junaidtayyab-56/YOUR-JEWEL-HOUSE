@@ -1,0 +1,18 @@
+# Supabase project configuration for YOUR JEWEL HOUSE.
+# Only the notify-admin function settings live here; the database itself
+# is created by supabase/setup.sql.
+
+[functions.notify-admin]
+# The database triggers in setup.sql call this function without a user
+# token whenever an order or contact message is inserted, so JWT
+# verification must be off. The function itself re-reads the saved row,
+# emails only the admin profiles, sends each notification once, and
+# still requires a signed-in admin token for its "test" email.
+verify_jwt = false
+
+[functions.store-assistant]
+# The storefront AI chat is open to guests, so JWT verification must be
+# off. The function only reads the public catalogue/settings/coupons
+# and answers from them; without a GEMINI_API_KEY secret it returns
+# 503 and the chat uses its built-in grounded answers instead.
+verify_jwt = false

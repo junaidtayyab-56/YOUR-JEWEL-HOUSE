@@ -44,5 +44,8 @@ export const IMAGES: Record<string, string> = {
 
 export function img(key: string | undefined | null): string {
   if (!key) return IMAGES["earrings-oval"]!;
+  // Uploaded product photos arrive as ready-to-show URLs (the admin's
+  // own 1–4 photos per product); library pictures arrive as keys.
+  if (/^(https?:\/\/|\.?\/|blob:|data:)/i.test(key)) return key;
   return IMAGES[key] ?? IMAGES["earrings-oval"]!;
 }

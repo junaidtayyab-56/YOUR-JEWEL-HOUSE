@@ -39,6 +39,8 @@ import { formatRs, useStore } from "../context/store";
 import { aBtn, aBtnGhost, aInput, aLabel, AError, orderStatusStyle } from "./AdminShared";
 
 type AdminProduct = ApiResponse<typeof api, "adminListProducts">["products"][number];
+type ProductImageRef = AdminProduct["imageRefs"][number];
+const MAX_PRODUCT_IMAGES = 4;
 type AdminOrder = ApiResponse<typeof api, "adminListOrders">["orders"][number];
 
 const ORDER_STATUSES = ["placed", "confirmed", "processing", "shipped", "delivered", "cancelled", "returned"] as const;
@@ -81,10 +83,12 @@ interface ProductFormState {
   price: string;
   salePrice: string;
   stock: string;
+  unlimitedOrders: boolean;
+  paymentOption: "cod" | "advance";
   isPublished: boolean;
   isFeatured: boolean;
   isBestseller: boolean;
-  imageKeys: string[];
+  images: ProductImageRef[];
 }
 
 const emptyProductForm: ProductFormState = {
@@ -96,10 +100,12 @@ const emptyProductForm: ProductFormState = {
   price: "",
   salePrice: "",
   stock: "10",
+  unlimitedOrders: false,
+  paymentOption: "cod",
   isPublished: true,
   isFeatured: false,
   isBestseller: false,
-  imageKeys: [],
+  images: [],
 };
 
 export function ProductsSection({ token }: { token: string }) {
@@ -111,6 +117,7 @@ export function ProductsSection({ token }: { token: string }) {
   const [showForm, setShowForm] = useState(false);
   const [form, setForm] = useState<ProductFormState>(emptyProductForm);
   const [error, setError] = useState<string | null>(null);
+  const [uploadingPhotos, setUploadingPhotos] = useState(false);
 
   const products = useQuery({
     queryKey: ["admin-products", token, search, catFilter],
@@ -141,10 +148,12 @@ export function ProductsSection({ token }: { token: string }) {
         price: Number(form.price),
         salePrice: form.salePrice.trim() === "" ? null : Number(form.salePrice),
         stock: Number(form.stock),
+        unlimitedOrders: form.unlimitedOrders,
+        paymentOption: form.paymentOption,
         isPublished: form.isPublished,
         isFeatured: form.isFeatured,
         isBestseller: form.isBestseller,
-        imageKeys: form.imageKeys,
+        images: form.images,
       };
       if (editing) {
         return await api.adminUpdateProduct({ ...payload, id: editing.id });
@@ -188,20 +197,84 @@ export function ProductsSection({ token }: { token: string }) {
       price: String(p.price),
       salePrice: p.salePrice != null ? String(p.salePrice) : "",
       stock: String(p.stock),
+      unlimitedOrders: p.unlimitedOrders,
+      paymentOption: p.paymentOption,
       isPublished: p.isPublished,
       isFeatured: p.isFeatured,
       isBestseller: p.isBestseller,
-      imageKeys: p.images,
+      images:
+        p.imageRefs && p.imageRefs.length > 0
+          ? p.imageRefs
+          : p.images.map((entry) =>
+              /^(https?:\/\/|\.?\/)/i.test(entry)
+                ? { key: "", url: entry, blobKey: null }
+                : { key: entry, url: "", blobKey: null },
+            ),
     });
     setError(null);
     setShowForm(true);
   };
 
-  const toggleImage = (key: string) =>
+  const toggleImage = (key: string) => {
+    if (form.images.some((r) => r.key === key)) {
+      setForm((f) => ({ ...f, images: f.images.filter((r) => r.key !== key) }));
+      return;
+    }
+    if (form.images.length >= MAX_PRODUCT_IMAGES) {
+      setError("A product can have up to 4 photos. Remove one photo first, then add another.");
+      return;
+    }
+    setError(null);
     setForm((f) => ({
       ...f,
-      imageKeys: f.imageKeys.includes(key) ? f.imageKeys.filter((k) => k !== key) : [...f.imageKeys, key].slice(0, 6),
+      images: [...f.images, { key, url: "", blobKey: null }].slice(0, MAX_PRODUCT_IMAGES),
     }));
+  };
+
+  const removeImage = (index: number) =>
+    setForm((f) => ({ ...f, images: f.images.filter((_, i) => i !== index) }));
+
+  // Upload the admin's own product photos — as many as they like, up
+  // to 4 photos on the product in total. Large phone photos are
+  // resized before upload, the same way as the homepage hero photo.
+  const onProductFiles = async (files: File[]) => {
+    const slots = MAX_PRODUCT_IMAGES - form.images.length;
+    if (slots <= 0) {
+      setError("A product can have up to 4 photos. Remove one photo first, then upload another.");
+      return;
+    }
+    const chosen = files.slice(0, slots);
+    if (files.length > slots) {
+      setError(
+        `Only ${slots} more photo${slots === 1 ? "" : "s"} can be added — a product can have up to 4 photos.`,
+      );
+    } else {
+      setError(null);
+    }
+    setUploadingPhotos(true);
+    try {
+      for (const file of chosen) {
+        if (!file.type.startsWith("image/")) {
+          setError("Please choose photo files (JPG, PNG or WebP) for the product.");
+          continue;
+        }
+        const prepared = await prepareUploadPhoto(file);
+        const { dataBase64, mimeType } = await fileToBase64(prepared);
+        const res = await api.adminUploadProductImage({ token, dataBase64, mimeType });
+        setForm((f) => ({
+          ...f,
+          images: [
+            ...f.images,
+            { key: "", url: res.url, blobKey: res.blobKey },
+          ].slice(0, MAX_PRODUCT_IMAGES),
+        }));
+      }
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "That photo could not be uploaded.");
+    } finally {
+      setUploadingPhotos(false);
+    }
+  };
 
   return (
     <div className="space-y-6">
@@ -233,7 +306,10 @@ export function ProductsSection({ token }: { token: string }) {
               if (form.name.trim().length < 2) return setError("Please give the product a name.");
               if (!form.categoryId && catList.length === 0) return setError("Create a category first.");
               if (!Number.isFinite(Number(form.price)) || Number(form.price) < 0) return setError("Please enter a valid price in Rs.");
-              if (form.imageKeys.length === 0) return setError("Please choose at least one product photo.");
+              if (form.images.length === 0)
+                return setError("Please add at least one product photo — upload your own or choose from the library (up to 4).");
+              if (form.images.length > MAX_PRODUCT_IMAGES)
+                return setError("A product can have up to 4 photos. Please remove the extra photo.");
               setError(null);
               save.mutate();
             }}
@@ -271,10 +347,99 @@ export function ProductsSection({ token }: { token: string }) {
               <label htmlFor="pf-sale" className={aLabel}>Sale price (Rs., optional)</label>
               <input id="pf-sale" {...FIELDS.adminCreateProduct.salePrice} type="number" value={form.salePrice} onChange={(e) => setForm({ ...form, salePrice: e.target.value })} className={aInput} placeholder="Leave empty for no sale" />
             </div>
-            <div>
+            <div className="sm:col-span-2">
               <label htmlFor="pf-stock" className={aLabel}>Stock quantity</label>
-              <input id="pf-stock" {...FIELDS.adminCreateProduct.stock} type="number" value={form.stock} onChange={(e) => setForm({ ...form, stock: e.target.value })} className={aInput} />
+              <div className="flex flex-col gap-3 sm:flex-row sm:items-stretch">
+                <input
+                  id="pf-stock"
+                  {...FIELDS.adminCreateProduct.stock}
+                  type="number"
+                  value={form.stock}
+                  disabled={form.unlimitedOrders}
+                  onChange={(e) => setForm({ ...form, stock: e.target.value })}
+                  className={`${aInput} sm:w-40 ${form.unlimitedOrders ? "opacity-50" : ""}`}
+                />
+                <label
+                  className={`flex flex-1 cursor-pointer items-start gap-3 border px-4 py-3 transition ${
+                    form.unlimitedOrders
+                      ? "border-[#c5a46d] bg-[#faf6ee]"
+                      : "border-[#e8e2d8] bg-white hover:border-[#c5a46d]"
+                  }`}
+                >
+                  <input
+                    type="checkbox"
+                    checked={form.unlimitedOrders}
+                    onChange={(e) =>
+                      setForm({ ...form, unlimitedOrders: e.target.checked })
+                    }
+                    className="mt-0.5 h-5 w-5 shrink-0 accent-[#a98850]"
+                  />
+                  <span>
+                    <span className="block text-sm font-semibold">
+                      Unlimited orders
+                    </span>
+                    <span className="mt-0.5 block text-xs font-light leading-relaxed text-[#81796e]">
+                      Select this and orders for this product can come
+                      unlimited — the stock quantity will not limit them.
+                      Leave it unselected and only as many orders can come
+                      as the stock allows, no more.
+                    </span>
+                  </span>
+                </label>
+              </div>
             </div>
+            <fieldset className="sm:col-span-2">
+              <legend className={aLabel}>Payment for this product — your choice</legend>
+              <div className="grid gap-3 sm:grid-cols-2">
+                <label
+                  className={`flex cursor-pointer items-start gap-3 border px-4 py-3 transition ${
+                    form.paymentOption === "cod"
+                      ? "border-[#c5a46d] bg-[#faf6ee]"
+                      : "border-[#e8e2d8] bg-white hover:border-[#c5a46d]"
+                  }`}
+                >
+                  <input
+                    type="radio"
+                    name="pf-payment"
+                    value="cod"
+                    checked={form.paymentOption === "cod"}
+                    onChange={() => setForm({ ...form, paymentOption: "cod" })}
+                    className="mt-0.5 h-5 w-5 shrink-0 accent-[#a98850]"
+                  />
+                  <span>
+                    <span className="block text-sm font-semibold">Cash on Delivery</span>
+                    <span className="mt-0.5 block text-xs font-light leading-relaxed text-[#81796e]">
+                      Payment later — the customer pays in cash when the
+                      order arrives.
+                    </span>
+                  </span>
+                </label>
+                <label
+                  className={`flex cursor-pointer items-start gap-3 border px-4 py-3 transition ${
+                    form.paymentOption === "advance"
+                      ? "border-[#c5a46d] bg-[#faf6ee]"
+                      : "border-[#e8e2d8] bg-white hover:border-[#c5a46d]"
+                  }`}
+                >
+                  <input
+                    type="radio"
+                    name="pf-payment"
+                    value="advance"
+                    checked={form.paymentOption === "advance"}
+                    onChange={() => setForm({ ...form, paymentOption: "advance" })}
+                    className="mt-0.5 h-5 w-5 shrink-0 accent-[#a98850]"
+                  />
+                  <span>
+                    <span className="block text-sm font-semibold">Advance Payment</span>
+                    <span className="mt-0.5 block text-xs font-light leading-relaxed text-[#81796e]">
+                      Payment first — the customer pays before the order is
+                      dispatched. Cash on Delivery will not be offered for
+                      this product.
+                    </span>
+                  </span>
+                </label>
+              </div>
+            </fieldset>
             <div className="flex flex-wrap items-end gap-x-5 gap-y-2 pb-1">
               {(
                 [
@@ -290,11 +455,79 @@ export function ProductsSection({ token }: { token: string }) {
               ))}
             </div>
             <fieldset className="sm:col-span-2">
-              <legend className={aLabel}>Product photos — tap to select up to 6 (first is the cover)</legend>
+              <legend className={aLabel}>
+                Product photos — add 1 to 4 (first is the cover) · {form.images.length} of 4 added
+              </legend>
+
+              {form.images.length > 0 && (
+                <div className="grid grid-cols-4 gap-2">
+                  {form.images.map((ref, i) => (
+                    <div key={`${ref.blobKey ?? ref.url ?? ref.key}-${i}`} className="relative overflow-hidden border-2 border-[#c5a46d]">
+                      <img
+                        src={ref.url || img(ref.key)}
+                        alt={`Product photo ${i + 1}`}
+                        className="aspect-[4/5] w-full bg-[#f1ede5] object-cover"
+                      />
+                      <span className="absolute left-1 top-1 flex h-5 w-5 items-center justify-center rounded-full bg-[#c5a46d] text-[11px] font-bold text-white">
+                        {i + 1}
+                      </span>
+                      {i === 0 && (
+                        <span className="absolute bottom-1 left-1 bg-[#29251f]/80 px-1.5 py-0.5 text-[9px] font-semibold uppercase tracking-[0.1em] text-[#faf8f4]">
+                          Cover
+                        </span>
+                      )}
+                      <button
+                        type="button"
+                        aria-label={`Remove photo ${i + 1}`}
+                        onClick={() => removeImage(i)}
+                        className="absolute right-1 top-1 flex h-6 w-6 items-center justify-center rounded-full bg-[#29251f]/80 text-[#faf8f4] transition hover:bg-[#9c3d2e]"
+                      >
+                        <X size={13} />
+                      </button>
+                    </div>
+                  ))}
+                </div>
+              )}
+
+              <label
+                htmlFor="pf-upload"
+                className={`mt-3 flex items-center justify-center gap-2 border border-dashed border-[#c5a46d] bg-[#faf6ee] px-4 py-4 text-[11px] font-semibold uppercase tracking-[0.14em] text-[#a98850] transition hover:bg-[#f5edda] ${
+                  uploadingPhotos || form.images.length >= MAX_PRODUCT_IMAGES
+                    ? "pointer-events-none opacity-50"
+                    : "cursor-pointer"
+                }`}
+              >
+                <Upload size={15} />
+                {uploadingPhotos
+                  ? "Uploading your photos…"
+                  : form.images.length >= MAX_PRODUCT_IMAGES
+                    ? "4 photos added — remove one to change"
+                    : "Upload your own photos (1 to 4)"}
+              </label>
+              <input
+                id="pf-upload"
+                type="file"
+                accept="image/jpeg,image/png,image/webp,image/gif,image/heic,image/heif"
+                multiple
+                className="sr-only"
+                disabled={uploadingPhotos || form.images.length >= MAX_PRODUCT_IMAGES}
+                onChange={(e) => {
+                  const files = Array.from(e.target.files ?? []);
+                  if (files.length > 0) void onProductFiles(files);
+                  e.target.value = "";
+                }}
+              />
+              <p className="mt-2 text-xs font-light text-[#81796e]">
+                Upload 1, 2, 3 or 4 photos of this product, as you wish — customers
+                see them all in the gallery when they open the product in the store.
+                Large photos are resized automatically.
+              </p>
+
+              <p className={`${aLabel} mt-5`}>Or choose from the store picture library</p>
               <div className="grid grid-cols-4 gap-2 sm:grid-cols-6 md:grid-cols-9">
                 {IMAGE_KEYS.map((key) => {
-                  const selected = form.imageKeys.includes(key);
-                  const order = form.imageKeys.indexOf(key);
+                  const order = form.images.findIndex((r) => r.key === key);
+                  const selected = order >= 0;
                   return (
                     <button
                       key={key}
@@ -312,16 +545,13 @@ export function ProductsSection({ token }: { token: string }) {
                   );
                 })}
               </div>
-              <p className="mt-2 text-xs font-light text-[#81796e]">
-                Photos come from the store's owned photography library (the same images used across the shop, stored in Supabase Storage buckets product-images / category-images for the live project). Custom uploads use those buckets with admin-only write access under RLS.
-              </p>
             </fieldset>
             <div className="sm:col-span-2">
               <AError message={error} />
             </div>
             <div className="flex flex-wrap gap-3 sm:col-span-2">
-              <button type="submit" disabled={save.isPending} className={aBtn}>
-                {save.isPending ? "Saving…" : editing ? "Save changes" : "Create product"}
+              <button type="submit" disabled={save.isPending || uploadingPhotos} className={aBtn}>
+                {save.isPending ? "Saving…" : uploadingPhotos ? "Uploading photos…" : editing ? "Save changes" : "Create product"}
               </button>
               <button type="button" onClick={() => { setShowForm(false); setEditing(null); }} className={aBtnGhost}>Cancel</button>
             </div>
@@ -365,13 +595,19 @@ export function ProductsSection({ token }: { token: string }) {
                       {p.salePrice != null && <span className="ml-2 text-xs text-[#81796e] line-through">{formatRs(p.price)}</span>}
                     </td>
                     <td className="py-3 pr-3">
-                      <span className={p.stock <= 0 ? "font-semibold text-[#9c3d2e]" : p.stock <= 5 ? "font-semibold text-[#a98850]" : ""}>{p.stock}</span>
+                      {p.unlimitedOrders ? (
+                        <span className="font-semibold text-[#4c6b4f]">Unlimited</span>
+                      ) : (
+                        <span className={p.stock <= 0 ? "font-semibold text-[#9c3d2e]" : p.stock <= 5 ? "font-semibold text-[#a98850]" : ""}>{p.stock}</span>
+                      )}
                     </td>
                     <td className="py-3 pr-3">
                       <span className="flex flex-wrap gap-1">
                         <span className={`px-2 py-0.5 text-[10px] font-semibold uppercase tracking-[0.1em] ${p.isPublished ? "bg-[#eef4ee] text-[#4c6b4f]" : "bg-[#f1ede5] text-[#81796e]"}`}>{p.isPublished ? "Live" : "Hidden"}</span>
                         {p.isFeatured && <span className="bg-[#f7f1e3] px-2 py-0.5 text-[10px] font-semibold uppercase tracking-[0.1em] text-[#a98850]">Featured</span>}
                         {p.isBestseller && <span className="bg-[#f7f1e3] px-2 py-0.5 text-[10px] font-semibold uppercase tracking-[0.1em] text-[#a98850]">Bestseller</span>}
+                        {p.unlimitedOrders && <span className="bg-[#eef4ee] px-2 py-0.5 text-[10px] font-semibold uppercase tracking-[0.1em] text-[#4c6b4f]">Unlimited orders</span>}
+                        {p.paymentOption === "advance" && <span className="bg-[#f7f1e3] px-2 py-0.5 text-[10px] font-semibold uppercase tracking-[0.1em] text-[#a98850]">Advance payment</span>}
                       </span>
                     </td>
                     <td className="py-3 text-right">
@@ -527,19 +763,24 @@ export function OrdersSection({ token }: { token: string }) {
       etaMinDays: number | null;
       etaMaxDays: number | null;
       trackingMessage: string;
+      paymentStatus?: string;
     }) =>
       api.adminUpdateOrderStatus({
         token,
         orderId: args.orderId,
         status: args.status,
-        paymentStatus: "",
+        paymentStatus: args.paymentStatus ?? "",
         etaMinDays: args.etaMinDays,
         etaMaxDays: args.etaMaxDays,
         trackingMessage: args.trackingMessage,
       }),
     onSuccess: (res) => {
       setSelected(res.order as AdminOrder);
-      setSavedNote("Tracking updated — the customer can now see this in My Orders.");
+      setSavedNote(
+        res.order.paymentMethod === "advance" && res.order.paymentStatus === "paid"
+          ? "Advance payment marked as received."
+          : "Tracking updated — the customer can now see this in My Orders.",
+      );
       void queryClient.invalidateQueries({ queryKey: ["admin-orders"] });
       void queryClient.invalidateQueries({ queryKey: ["admin-dashboard"] });
     },
@@ -681,8 +922,8 @@ export function OrdersSection({ token }: { token: string }) {
                 <div className="flex justify-between"><dt className="text-[#81796e]">Subtotal</dt><dd>{formatRs(selected.subtotal)}</dd></div>
                 {selected.discount > 0 && <div className="flex justify-between"><dt className="text-[#81796e]">Discount {selected.couponCode ? `(${selected.couponCode})` : ""}</dt><dd>− {formatRs(selected.discount)}</dd></div>}
                 <div className="flex justify-between"><dt className="text-[#81796e]">Delivery</dt><dd>{selected.deliveryFee === 0 ? "Free" : formatRs(selected.deliveryFee)}</dd></div>
-                <div className="flex justify-between border-t border-[#f1ede5] pt-2 text-base font-semibold text-[#29251f]"><dt>Total (COD)</dt><dd>{formatRs(selected.total)}</dd></div>
-                <div className="flex justify-between"><dt className="text-[#81796e]">Payment</dt><dd className="capitalize">{selected.paymentStatus.replace(/_/g, " ")}</dd></div>
+                <div className="flex justify-between border-t border-[#f1ede5] pt-2 text-base font-semibold text-[#29251f]"><dt>Total ({selected.paymentMethod === "advance" ? "Advance" : "COD"})</dt><dd>{formatRs(selected.total)}</dd></div>
+                <div className="flex justify-between"><dt className="text-[#81796e]">Payment</dt><dd>{selected.paymentMethod === "advance" ? "Advance payment" : "Cash on Delivery"} · <span className="capitalize">{selected.paymentStatus.replace(/_/g, " ")}</span></dd></div>
                 <div className="flex justify-between"><dt className="text-[#81796e]">Supabase</dt><dd>{selected.supabaseSaved ? "Saved" : "Store database only"}</dd></div>
               </dl>
               <div className="border-t border-[#f1ede5] pt-4">
@@ -812,7 +1053,26 @@ export function OrdersSection({ token }: { token: string }) {
                 >
                   {update.isPending ? "Saving…" : "Save tracking update"}
                 </button>
-                <p className="mt-2 text-xs font-light leading-relaxed text-[#81796e]">Marking an order Delivered records Cash on Delivery as paid. Cancelling restocks its items automatically.</p>
+                {selected.paymentMethod === "advance" && selected.paymentStatus === "advance_pending" && (
+                  <button
+                    type="button"
+                    disabled={update.isPending}
+                    onClick={() =>
+                      update.mutate({
+                        orderId: selected.id,
+                        status: selected.status as typeof formStatus,
+                        etaMinDays: selected.etaMinDays,
+                        etaMaxDays: selected.etaMaxDays,
+                        trackingMessage: selected.trackingMessage ?? "",
+                        paymentStatus: "paid",
+                      })
+                    }
+                    className="mt-3 w-full border border-[#c5a46d] bg-[#faf6ee] px-6 py-3 text-[11px] font-semibold uppercase tracking-[0.18em] text-[#a98850] transition hover:bg-[#f5edda] disabled:opacity-60"
+                  >
+                    Mark advance payment received
+                  </button>
+                )}
+                <p className="mt-2 text-xs font-light leading-relaxed text-[#81796e]">Marking an order Delivered records Cash on Delivery as paid. Advance-payment orders stay “advance pending” until you mark the payment received. Cancelling restocks its items automatically.</p>
               </div>
             </div>
           )}
@@ -1137,10 +1397,11 @@ const HERO_DEFAULTS: Record<string, string> = {
 
 // Large phone photos are shrunk to at most 1920px on the long edge and
 // re-encoded as JPEG before upload, so any photo the admin picks fits
-// the upload limit and loads quickly on the homepage. If the browser
+// the upload limit and loads quickly (homepage hero and product
+// photos alike). If the browser
 // cannot decode the file here, the original is sent as-is and the
 // server's type/size checks give the final word.
-async function prepareHeroPhoto(file: File): Promise<File> {
+async function prepareUploadPhoto(file: File): Promise<File> {
   try {
     const bitmap = await createImageBitmap(file);
     const maxEdge = 1920;
@@ -1230,7 +1491,7 @@ export function HomepageSection({ token }: { token: string }) {
     }
     setUploading(true);
     try {
-      const prepared = await prepareHeroPhoto(file);
+      const prepared = await prepareUploadPhoto(file);
       const { dataBase64, mimeType } = await fileToBase64(prepared);
       const res = await api.adminUploadHeroImage({ token, dataBase64, mimeType });
       setForm({
@@ -1697,7 +1958,8 @@ export function SettingsSection({ token }: { token: string }) {
         </Panel>
         <Panel title="Payments">
           <div className="space-y-2 text-sm font-light leading-relaxed text-[#5c554b]">
-            <p><span className="font-medium text-[#29251f]">Cash on Delivery</span> — active at checkout.</p>
+            <p><span className="font-medium text-[#29251f]">Cash on Delivery</span> — active at checkout for products set to Cash on Delivery.</p>
+            <p><span className="font-medium text-[#29251f]">Advance Payment</span> — your choice per product: in Admin → Products, set a product to Advance Payment and its payment is taken first, before dispatch; Cash on Delivery is then not offered for that product. Advance orders arrive as “advance pending” — mark the payment received from Admin → Orders once it reaches you.</p>
             <p><span className="font-medium text-[#29251f]">Online Payment</span> — coming soon. It is shown at checkout as unavailable and cannot be selected until a payment provider is connected.</p>
           </div>
         </Panel>
@@ -1941,7 +2203,8 @@ export function StoriesSection({ token }: { token: string }) {
                       playsInline
                       preload="metadata"
                       aria-label={s.title}
-                      className="h-14 w-14 shrink-0 rounded-full object-cover"
+                      onLoadedMetadata={(e) => { const v = e.currentTarget; if (v.duration > 0.2 && v.currentTime === 0) { try { v.currentTime = 0.1; } catch { /* first frame still shows */ } } }}
+                      className="h-14 w-14 shrink-0 rounded-full bg-[#f1ede5] object-cover"
                     />
                   ) : (
                     <img
@@ -2161,7 +2424,7 @@ export function StoriesSection({ token }: { token: string }) {
             {previewSrc && (
               <div className="mt-4 flex items-center gap-3">
                 {previewIsVideo ? (
-                  <video src={previewSrc} muted playsInline preload="metadata" aria-label="Story preview" className="h-20 w-20 rounded-full object-cover" />
+                  <video src={previewSrc} muted playsInline preload="metadata" aria-label="Story preview" onLoadedMetadata={(e) => { const v = e.currentTarget; if (v.duration > 0.2 && v.currentTime === 0) { try { v.currentTime = 0.1; } catch { /* first frame still shows */ } } }} className="h-20 w-20 rounded-full bg-[#f1ede5] object-cover" />
                 ) : (
                   <img src={previewSrc} alt="Story preview" className="h-20 w-20 rounded-full object-cover" />
                 )}

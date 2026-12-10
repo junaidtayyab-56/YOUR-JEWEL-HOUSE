@@ -1,7 +1,7 @@
 // Authentication (sign in, register, forgot/reset password) and the
 // customer account dashboard: profile, orders, addresses, password.
 
-import { useState, type FormEvent, type ReactNode } from "react";
+import { useEffect, useState, type FormEvent, type ReactNode } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
 Eye,
@@ -109,7 +109,12 @@ function FormError({ message }: { message: string | null }) {
 // -------------------------------------------------------------------- auth
 
 export function LoginPage({ next }: { next?: Route }) {
-  const { navigate, signIn, showToast } = useStore();
+  const { navigate, signIn, showToast, isSignedIn, sessionLoading } =
+    useStore();
+  // Already signed in on this device: never ask again.
+  useEffect(() => {
+    if (!sessionLoading && isSignedIn) navigate(next ?? { name: "account" });
+  }, [sessionLoading, isSignedIn, navigate, next]);
   const [email, setEmail] = useState("");
   const [password, setPassword] = useState("");
   const [error, setError] = useState<string | null>(null);
@@ -124,7 +129,14 @@ export function LoginPage({ next }: { next?: Route }) {
       setError(err instanceof Error ? err.message : "Sign in failed. Please try again."),
   });
   return (
-    <AuthShell title="Welcome Back" subtitle="Sign in to track orders, manage your wishlist and check out faster.">
+    <AuthShell
+      title="Welcome Back"
+      subtitle={
+        next?.name === "checkout"
+          ? "Sign in to place your order. New here? Create your account first — your bag stays saved, and you stay signed in on this device."
+          : "Sign in to track orders and manage your wishlist. You stay signed in on this device."
+      }
+    >
       <form
         onSubmit={(e: FormEvent) => {
           e.preventDefault();
@@ -162,7 +174,12 @@ export function LoginPage({ next }: { next?: Route }) {
 }
 
 export function RegisterPage({ next }: { next?: Route }) {
-  const { navigate, signIn, showToast } = useStore();
+  const { navigate, signIn, showToast, isSignedIn, sessionLoading } =
+    useStore();
+  // Already signed in on this device: never ask again.
+  useEffect(() => {
+    if (!sessionLoading && isSignedIn) navigate(next ?? { name: "account" });
+  }, [sessionLoading, isSignedIn, navigate, next]);
   const [fullName, setFullName] = useState("");
   const [email, setEmail] = useState("");
   const [phone, setPhone] = useState("");
@@ -192,7 +209,14 @@ export function RegisterPage({ next }: { next?: Route }) {
     register.mutate();
   };
   return (
-    <AuthShell title="Create Your Account" subtitle="One account for faster checkout, order tracking and a wishlist that follows you.">
+    <AuthShell
+      title="Create Your Account"
+      subtitle={
+        next?.name === "checkout"
+          ? "Create your account to place your order — your bag stays saved, and once made, you stay signed in on this device."
+          : "One account to place orders, track them from your profile, and keep a wishlist that follows you. You stay signed in on this device."
+      }
+    >
       <form onSubmit={submit} className="space-y-4">
         <div>
           <label htmlFor="reg-name" className={labelCls}>Full name</label>
@@ -331,7 +355,15 @@ function statusLabel(order: Order): string {
 }
 
 export function AccountPage() {
-  const { customer, isSignedIn, token, signOut, navigate, showToast } = useStore();
+  const {
+    customer,
+    isSignedIn,
+    sessionLoading,
+    token,
+    signOut,
+    navigate,
+    showToast,
+  } = useStore();
   const queryClient = useQueryClient();
   const [tab, setTab] = useState<Tab>("profile");
 
@@ -416,13 +448,26 @@ export function AccountPage() {
     onError: (err) => showToast(err instanceof Error ? err.message : "Could not delete."),
   });
 
+  // The saved session is still restoring: wait, rather than asking
+  // a signed-in customer to sign in again.
+  if (sessionLoading) {
+    return (
+      <main className="mx-auto max-w-md px-4 py-20 text-center">
+        <p className="font-light text-[#81796e]" role="status">
+          Loading your account…
+        </p>
+      </main>
+    );
+  }
+
   if (!isSignedIn) {
     return (
       <main className="mx-auto max-w-md px-4 py-16 text-center">
         <User size={40} className="mx-auto text-[#c5a46d]" />
         <h1 className="font-display mt-4 text-3xl font-medium">Your account</h1>
         <p className="mt-2 font-light text-[#81796e]">
-          Sign in to see your orders, saved addresses and profile.
+          Sign in to see your orders, saved addresses and profile. Once
+          your account is made, you stay signed in on this device.
         </p>
         <div className="mt-6 flex justify-center gap-3">
           <button type="button" onClick={() => navigate({ name: "login" })} className="bg-[#29251f] px-7 py-3 text-[11px] font-semibold uppercase tracking-[0.18em] text-[#faf8f4]">
@@ -560,7 +605,7 @@ export function AccountPage() {
                       </ul>
                       <div className="mt-3 flex flex-wrap justify-between gap-2 border-t border-[#f1ede5] pt-3 text-sm">
                         <span className="font-light text-[#81796e]">
-                          {order.city} · Cash on Delivery
+                          {order.city} · {order.paymentMethod === "advance" ? (order.paymentStatus === "paid" ? "Advance Payment — received" : "Advance Payment — payment first") : "Cash on Delivery"}
                           {order.discount > 0 ? ` · Coupon ${order.couponCode ?? ""} applied` : ""}
                         </span>
                         <span className="font-semibold">Total {formatRs(order.total)}</span>

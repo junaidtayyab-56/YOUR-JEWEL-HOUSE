@@ -77,7 +77,9 @@ export function HomePage() {
     queryFn: () => api.listActiveCoupons({}),
   });
   const offer = coupons.data?.coupons[0];
-  const featuredSet = data?.featured.find((p) => p.stock > 0) ?? data?.featured[0];
+  const featuredSet =
+    data?.featured.find((p) => p.unlimitedOrders || p.stock > 0) ??
+    data?.featured[0];
 
   // Hero content is managed in Admin → Homepage (CMS): the picture can be
   // replaced or hidden, and every line of text edited, without code.
@@ -134,7 +136,7 @@ export function HomePage() {
   const heroTitleAccent = settings["hero_title_accent"] || "Detail.";
   const heroSubtitle =
     settings["hero_subtitle"] ||
-    "Hand-finished artificial jewellery in warm champagne gold — necklaces, earrings, rings and sets designed to be worn, loved and kept. Delivered across Pakistan, payable on delivery.";
+    "Hand-finished artificial jewellery in warm champagne gold — necklaces, earrings, rings and sets designed to be worn, loved and kept. Delivered across Pakistan — Cash on Delivery or advance payment, as marked on each piece.";
   const heroCaptionKicker = settings["hero_caption_kicker"] || "As worn";
   const heroCaption = settings["hero_caption"] || "The Layered Gold Edit";
 
@@ -187,8 +189,8 @@ export function HomePage() {
             </div>
             <div>
               <dt className="sr-only">Payment</dt>
-              <dd className="font-display text-xl font-medium">COD</dd>
-              <dd className="text-xs uppercase tracking-[0.14em] text-[#81796e]">Pay on delivery</dd>
+              <dd className="font-display text-xl font-medium">COD / Advance</dd>
+              <dd className="text-xs uppercase tracking-[0.14em] text-[#81796e]">As marked per piece</dd>
             </div>
             <div>
               <dt className="sr-only">Returns</dt>

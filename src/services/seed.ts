@@ -73,7 +73,7 @@ export const SEED_SETTINGS: Record<string, string> = {
   hero_title_top: "Elegance in",
   hero_title_accent: "Detail.",
   hero_subtitle:
-    "Hand-finished artificial jewellery in warm champagne gold — necklaces, earrings, rings and sets designed to be worn, loved and kept. Delivered across Pakistan, payable on delivery.",
+    "Hand-finished artificial jewellery in warm champagne gold — necklaces, earrings, rings and sets designed to be worn, loved and kept. Delivered across Pakistan — Cash on Delivery or advance payment, as marked on each piece.",
   hero_caption_kicker: "As worn",
   hero_caption: "The Layered Gold Edit",
 };

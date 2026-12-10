@@ -33,6 +33,11 @@ export interface Product {
   price: number;
   salePrice: number | null;
   stock: number;
+  unlimitedOrders: boolean;
+  // Admin payment choice for this product: "cod" = Cash on Delivery
+  // (pay when the order arrives), "advance" = payment first, before
+  // dispatch.
+  paymentOption: "cod" | "advance";
   isFeatured: boolean;
   isBestseller: boolean;
   images: string[];
@@ -41,9 +46,19 @@ export interface Product {
   createdAt: string;
 }
 
+// One product photo as the Admin Panel works with it: a library
+// picture (key), an uploaded file (blobKey + its public url), or a
+// public image URL (url). A product carries 1–4 photos.
+export interface ProductImageRef {
+  key: string;
+  url: string;
+  blobKey: string | null;
+}
+
 export interface AdminProduct extends Product {
   categoryId: number;
   isPublished: boolean;
+  imageRefs: ProductImageRef[];
   updatedAt: string;
 }
 
@@ -76,6 +91,9 @@ export interface Review {
 
 export interface OrderItem {
   productId: number;
+  // Stable catalogue slug — the Meta Pixel content ID, matching
+  // ViewContent/AddToCart/InitiateCheckout.
+  productSlug: string;
   productName: string;
   imageKey: string;
   unitPrice: number;

@@ -1,13 +1,25 @@
 // Shop page (filters, search, sort, load more) and the product details
 // page (gallery, specifications, quantity, reviews, related products).
 
-import { useEffect, useMemo, useState, type FormEvent } from "react";
+import {
+  useEffect,
+  useId,
+  useMemo,
+  useRef,
+  useState,
+  type FormEvent,
+} from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
+Banknote,
 ChevronDown,
+ChevronLeft,
+ChevronRight,
+Gem,
 Heart,
 Minus,
 Plus,
+RotateCcw,
 ShieldCheck,
 ShoppingBag,
 SlidersHorizontal,
@@ -19,6 +31,7 @@ Zap,
 import { api } from "../api";
 import { FIELDS } from "../fields";
 import { img } from "../images";
+import { trackMetaViewContent } from "../metaPixel";
 import {
 Eyebrow,
 Price,
@@ -46,6 +59,7 @@ function FilterPanel({
   ceiling,
   inStockOnly,
   setInStockOnly,
+  embedded = false,
 }: {
   categories: Array<{ slug: string; name: string; productCount: number }>;
   category: string | undefined;
@@ -55,81 +69,188 @@ function FilterPanel({
   ceiling: number;
   inStockOnly: boolean;
   setInStockOnly: (b: boolean) => void;
+  embedded?: boolean;
 }) {
+  const uid = useId().replace(/:/g, "");
+  const totalPieces = categories.reduce((sum, c) => sum + c.productCount, 0);
+  const activeFilterCount =
+    (category ? 1 : 0) + (maxPrice != null ? 1 : 0) + (inStockOnly ? 1 : 0);
+  const categoryButtonClass = (active: boolean) =>
+    `flex min-h-11 w-full items-center gap-2.5 rounded-[4px] px-3 py-2.5 text-left text-sm transition duration-200 ${
+      active
+        ? "bg-[#efe0c6] font-medium text-[#5f4630] shadow-[inset_0_0_0_1px_#d8bf96]"
+        : "font-light text-[#6f665b] hover:translate-x-0.5 hover:bg-white/75 hover:text-[#29251f]"
+    }`;
+  const countClass = (active: boolean) =>
+    `min-w-7 rounded-full px-2 py-0.5 text-center text-[11px] font-medium ${
+      active ? "bg-[#c5a46d] text-white" : "bg-white/80 text-[#81796e]"
+    }`;
+
   return (
-    <div className="space-y-8">
-      <div>
-        <h3 className="text-[11px] font-semibold uppercase tracking-[0.24em] text-[#29251f]">
-          Category
-        </h3>
-        <div className="mt-3 space-y-1">
-          <button
-            type="button"
-            onClick={() => setCategory(undefined)}
-            className={`block w-full py-1.5 text-left text-sm transition ${
-              !category ? "font-medium text-[#a98850]" : "font-light text-[#81796e] hover:text-[#29251f]"
-            }`}
+    <div
+      className={
+        embedded
+          ? "overflow-hidden"
+          : "store-sidebar-surface overflow-hidden rounded-[6px] border border-[#e2d3b8] shadow-[0_18px_45px_rgba(169,136,80,0.16)]"
+      }
+    >
+      {!embedded && (
+        <div className="border-b border-[#e8dcc6] bg-white/45 px-5 py-5">
+          <p className="flex items-center gap-2 text-[10px] font-semibold uppercase tracking-[0.28em] text-[#a98850]">
+            <Gem size={14} aria-hidden />
+            Refine
+            {activeFilterCount > 0 && (
+              <span className="ml-auto flex h-5 min-w-5 items-center justify-center rounded-full bg-[#c5a46d] px-1.5 text-[11px] font-semibold tracking-normal text-white">
+                {activeFilterCount}
+              </span>
+            )}
+          </p>
+          <h2 className="font-display mt-2 text-[26px] font-medium leading-none text-[#29251f]">
+            Find your piece
+          </h2>
+          <p className="mt-2 text-[13px] font-light leading-relaxed text-[#81796e]">
+            Choose a collection, price and availability.
+          </p>
+        </div>
+      )}
+
+      <div className="space-y-7 px-5 py-5">
+        <section aria-labelledby={`filter-category-${uid}`}>
+          <h3
+            id={`filter-category-${uid}`}
+            className="text-[11px] font-semibold uppercase tracking-[0.24em] text-[#29251f]"
           >
-            All Jewellery
-          </button>
-          {categories.map((c) => (
+            Category
+          </h3>
+          <div className="mt-3 space-y-1">
             <button
-              key={c.slug}
               type="button"
-              onClick={() => setCategory(c.slug)}
-              className={`flex w-full items-baseline justify-between py-1.5 text-left text-sm transition ${
-                category === c.slug ? "font-medium text-[#a98850]" : "font-light text-[#81796e] hover:text-[#29251f]"
-              }`}
+              aria-pressed={!category}
+              onClick={() => setCategory(undefined)}
+              className={categoryButtonClass(!category)}
             >
-              {c.name}
-              <span className="text-xs">{c.productCount}</span>
+              <span
+                aria-hidden
+                className={`h-1.5 w-1.5 shrink-0 rotate-45 ${
+                  !category ? "bg-[#a98850]" : "border border-[#c5a46d] bg-white/70"
+                }`}
+              />
+              <span className="flex-1">All Jewellery</span>
+              <span className={countClass(!category)}>{totalPieces}</span>
             </button>
-          ))}
-        </div>
-      </div>
-      <div>
-        <h3 className="text-[11px] font-semibold uppercase tracking-[0.24em] text-[#29251f]">
-          Max price
-        </h3>
-        <label htmlFor="price-range" className="sr-only">
-          Maximum price in rupees
-        </label>
-        <input
-          id="price-range"
-          type="range"
-          min={500}
-          max={Math.max(ceiling, 500)}
-          step={100}
-          value={maxPrice ?? Math.max(ceiling, 500)}
-          onChange={(e) => setMaxPrice(Number(e.target.value))}
-          className="mt-4 w-full accent-[#c5a46d]"
-        />
-        <div className="mt-1 flex justify-between text-xs text-[#81796e]">
-          <span>{formatRs(500)}</span>
-          <span className="font-medium text-[#29251f]">
-            Up to {formatRs(maxPrice ?? ceiling)}
-          </span>
-        </div>
-        {maxPrice != null && (
+            {categories.map((c) => {
+              const active = category === c.slug;
+              return (
+                <button
+                  key={c.slug}
+                  type="button"
+                  aria-pressed={active}
+                  onClick={() => setCategory(c.slug)}
+                  className={categoryButtonClass(active)}
+                >
+                  <span
+                    aria-hidden
+                    className={`h-1.5 w-1.5 shrink-0 rotate-45 ${
+                      active ? "bg-[#a98850]" : "border border-[#c5a46d] bg-white/70"
+                    }`}
+                  />
+                  <span className="flex-1">{c.name}</span>
+                  <span className={countClass(active)}>{c.productCount}</span>
+                </button>
+              );
+            })}
+          </div>
+        </section>
+
+        <section aria-labelledby={`filter-price-${uid}`}>
+          <div className="flex items-center justify-between gap-3">
+            <h3
+              id={`filter-price-${uid}`}
+              className="text-[11px] font-semibold uppercase tracking-[0.24em] text-[#29251f]"
+            >
+              Max price
+            </h3>
+            <span className="rounded-full bg-[#efe0c6] px-2.5 py-1 text-[11px] font-semibold text-[#5f4630]">
+              {formatRs(maxPrice ?? ceiling)}
+            </span>
+          </div>
+          <div className="mt-3 border border-[#eadfc9] bg-white/60 px-4 py-4">
+            <label htmlFor={`price-range-${uid}`} className="sr-only">
+              Maximum price in rupees
+            </label>
+            <input
+              id={`price-range-${uid}`}
+              aria-label="Maximum price in rupees"
+              type="range"
+              min={500}
+              max={Math.max(ceiling, 500)}
+              step={100}
+              value={maxPrice ?? Math.max(ceiling, 500)}
+              onChange={(e) => setMaxPrice(Number(e.target.value))}
+              className="w-full accent-[#c5a46d]"
+            />
+            <div className="mt-1 flex justify-between text-xs text-[#81796e]">
+              <span>{formatRs(500)}</span>
+              <span className="font-medium text-[#29251f]">
+                Up to {formatRs(maxPrice ?? ceiling)}
+              </span>
+            </div>
+            {maxPrice != null && (
+              <button
+                type="button"
+                onClick={() => setMaxPrice(null)}
+                className="mt-2 text-xs font-medium uppercase tracking-[0.14em] text-[#a98850] underline underline-offset-4"
+              >
+                Clear price filter
+              </button>
+            )}
+          </div>
+        </section>
+
+        <section aria-labelledby={`filter-availability-${uid}`}>
+          <h3
+            id={`filter-availability-${uid}`}
+            className="text-[11px] font-semibold uppercase tracking-[0.24em] text-[#29251f]"
+          >
+            Availability
+          </h3>
+          <label className="mt-3 flex cursor-pointer items-center justify-between gap-4 border border-[#eadfc9] bg-white/60 px-4 py-3.5">
+            <span>
+              <span className="block text-sm font-medium text-[#29251f]">
+                In stock only
+              </span>
+              <span className="mt-0.5 block text-xs font-light text-[#81796e]">
+                Hide sold-out pieces
+              </span>
+            </span>
+            <input
+              type="checkbox"
+              aria-label="In stock only"
+              checked={inStockOnly}
+              onChange={(e) => setInStockOnly(e.target.checked)}
+              className="peer sr-only"
+            />
+            <span
+              aria-hidden
+              className="relative h-7 w-12 shrink-0 rounded-full bg-[#ddd2bf] transition peer-checked:bg-[#c5a46d] peer-focus-visible:ring-2 peer-focus-visible:ring-[#c5a46d] peer-focus-visible:ring-offset-2 after:absolute after:left-1 after:top-1 after:h-5 after:w-5 after:rounded-full after:bg-white after:shadow after:transition peer-checked:after:translate-x-5"
+            />
+          </label>
+        </section>
+
+        {activeFilterCount > 0 && (
           <button
             type="button"
-            onClick={() => setMaxPrice(null)}
-            className="mt-2 text-xs uppercase tracking-[0.14em] text-[#a98850] underline underline-offset-4"
+            onClick={() => {
+              setCategory(undefined);
+              setMaxPrice(null);
+              setInStockOnly(false);
+            }}
+            className="flex min-h-11 w-full items-center justify-center gap-2 border border-[#d8bf96] bg-white/70 px-4 py-3 text-[11px] font-semibold uppercase tracking-[0.18em] text-[#5f4630] transition hover:bg-white"
           >
-            Clear price filter
+            <RotateCcw size={14} aria-hidden />
+            Clear all filters
           </button>
         )}
-      </div>
-      <div>
-        <label className="flex cursor-pointer items-center gap-3 text-sm">
-          <input
-            type="checkbox"
-            checked={inStockOnly}
-            onChange={(e) => setInStockOnly(e.target.checked)}
-            className="h-5 w-5 accent-[#c5a46d]"
-          />
-          In stock only
-        </label>
       </div>
     </div>
   );
@@ -203,6 +324,8 @@ export function ShopPage({
     inStockOnly,
     setInStockOnly,
   };
+  const activeFilterCount =
+    (category ? 1 : 0) + (maxPrice != null ? 1 : 0) + (inStockOnly ? 1 : 0);
 
   return (
     <main className="mx-auto max-w-7xl px-4 py-10 sm:px-6">
@@ -215,12 +338,12 @@ export function ShopPage({
         </h1>
         <p className="mx-auto mt-3 max-w-lg font-light text-[#81796e]">
           {activeCategory?.description ??
-            "Every piece is hand-finished, nickel-free and delivered across Pakistan with Cash on Delivery."}
+            "Every piece is hand-finished, nickel-free and delivered across Pakistan — Cash on Delivery or advance payment, as marked on each piece."}
         </p>
       </div>
 
-      <div className="mt-10 grid gap-10 lg:grid-cols-[220px_1fr]">
-        <aside className="hidden lg:block">
+      <div className="mt-10 grid gap-10 lg:grid-cols-[260px_1fr] lg:gap-8 xl:gap-10">
+        <aside aria-label="Shop filters" className="hidden lg:block">
           <div className="sticky top-40">
             <FilterPanel {...filterProps} />
           </div>
@@ -250,10 +373,20 @@ export function ShopPage({
             </form>
             <button
               type="button"
+              aria-label={
+                activeFilterCount > 0
+                  ? `Filters, ${activeFilterCount} active`
+                  : "Filters"
+              }
               onClick={() => setDrawerOpen(true)}
-              className="inline-flex h-11 items-center gap-2 border border-[#e8e2d8] bg-white px-4 text-[11px] font-semibold uppercase tracking-[0.16em] lg:hidden"
+              className="inline-flex h-11 items-center gap-2 border border-[#d8bf96] bg-[#fffaf0] px-4 text-[11px] font-semibold uppercase tracking-[0.16em] text-[#5f4630] shadow-sm lg:hidden"
             >
-              <SlidersHorizontal size={15} /> Filters
+              <SlidersHorizontal size={15} aria-hidden /> Filters
+              {activeFilterCount > 0 && (
+                <span className="flex h-5 min-w-5 items-center justify-center rounded-full bg-[#c5a46d] px-1.5 text-[11px] font-semibold tracking-normal text-white">
+                  {activeFilterCount}
+                </span>
+              )}
             </button>
             <div className="relative ml-auto">
               <label htmlFor="sort-select" className="sr-only">
@@ -345,32 +478,62 @@ export function ShopPage({
       </div>
 
       {drawerOpen && (
-        <div className="fixed inset-0 z-50 lg:hidden">
+        <div
+          className="fixed inset-0 z-[70] lg:hidden"
+          role="dialog"
+          aria-modal="true"
+          aria-label="Shop filters"
+        >
           <div
-            className="absolute inset-0 bg-[#29251f]/40"
+            aria-hidden
+            className="sidebar-backdrop absolute inset-0 bg-[#29251f]/45 backdrop-blur-[2px]"
             onClick={() => setDrawerOpen(false)}
           />
-          <div className="absolute inset-y-0 left-0 w-[85%] max-w-xs overflow-y-auto bg-[#faf8f4] px-5 py-5 shadow-xl">
-            <div className="mb-6 flex items-center justify-between">
-              <span className="font-display text-xl font-medium">Filters</span>
+          <aside className="sidebar-drawer store-sidebar-surface absolute inset-y-0 left-0 flex w-[88%] max-w-[340px] flex-col overflow-hidden border-r border-[#e2d3b8] shadow-[24px_0_60px_rgba(57,45,41,0.22)]">
+            <div className="border-b border-[#e8dcc6] bg-white/45 px-5 pb-5 pt-safe">
+              <div className="flex items-start justify-between gap-4 pt-5">
+                <div>
+                  <p className="flex items-center gap-2 text-[10px] font-semibold uppercase tracking-[0.28em] text-[#a98850]">
+                    <Gem size={14} aria-hidden />
+                    Refine
+                    {activeFilterCount > 0 && (
+                      <span className="flex h-5 min-w-5 items-center justify-center rounded-full bg-[#c5a46d] px-1.5 text-[11px] font-semibold tracking-normal text-white">
+                        {activeFilterCount}
+                      </span>
+                    )}
+                  </p>
+                  <h2 className="font-display mt-2 text-[28px] font-medium leading-none text-[#29251f]">
+                    Filters
+                  </h2>
+                  <p className="mt-2 text-[13px] font-light leading-relaxed text-[#81796e]">
+                    Find the piece that suits you.
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  aria-label="Close filters"
+                  onClick={() => setDrawerOpen(false)}
+                  className="flex h-11 w-11 shrink-0 items-center justify-center rounded-full border border-[#e2d3b8] bg-white/75 text-[#29251f] shadow-sm transition hover:bg-white"
+                >
+                  <X size={20} aria-hidden />
+                </button>
+              </div>
+            </div>
+
+            <div className="min-h-0 flex-1 overflow-y-auto">
+              <FilterPanel {...filterProps} embedded />
+            </div>
+
+            <div className="border-t border-[#e2d3b8] bg-white/55 px-4 pt-4 pb-safe">
               <button
                 type="button"
-                aria-label="Close filters"
                 onClick={() => setDrawerOpen(false)}
-                className="flex h-10 w-10 items-center justify-center"
+                className="mb-4 min-h-12 w-full bg-[#29251f] px-4 py-3.5 text-[11px] font-semibold uppercase tracking-[0.2em] text-[#faf8f4] transition hover:bg-[#392d29]"
               >
-                <X size={20} />
+                Show {list.length} {list.length === 1 ? "piece" : "pieces"}
               </button>
             </div>
-            <FilterPanel {...filterProps} />
-            <button
-              type="button"
-              onClick={() => setDrawerOpen(false)}
-              className="mt-8 w-full bg-[#29251f] py-3.5 text-[11px] font-semibold uppercase tracking-[0.2em] text-[#faf8f4]"
-            >
-              Show results
-            </button>
-          </div>
+          </aside>
         </div>
       )}
     </main>
@@ -380,8 +543,16 @@ export function ShopPage({
 // ------------------------------------------------------------ product page
 
 export function ProductPage({ slug }: { slug: string }) {
-  const { navigate, addToCart, wishlistIds, toggleWishlist, isSignedIn, token, showToast } =
-    useStore();
+  const {
+    navigate,
+    addToCart,
+    wishlistIds,
+    toggleWishlist,
+    isSignedIn,
+    token,
+    showToast,
+    goToCheckout,
+  } = useStore();
   const queryClient = useQueryClient();
   const detail = useQuery({
     queryKey: ["product", slug],
@@ -400,13 +571,27 @@ export function ProductPage({ slug }: { slug: string }) {
   }, [slug]);
 
   // If stock drops while this page is open, pull the selected quantity
-  // back inside what is actually available.
+  // back inside what is actually available. Unlimited-orders products
+  // have no stock ceiling, so their quantity is never pulled back.
   const liveStock = detail.data?.product.stock;
+  const liveUnlimited = detail.data?.product.unlimitedOrders;
   useEffect(() => {
-    if (liveStock !== undefined) {
+    if (liveStock !== undefined && !liveUnlimited) {
       setQtyLocal((q) => Math.max(1, Math.min(q, Math.max(liveStock, 1))));
     }
-  }, [liveStock]);
+  }, [liveStock, liveUnlimited]);
+
+  // Meta Pixel ViewContent — once per product viewed, after the real
+  // product (and its live price) has loaded.
+  const viewedProduct = detail.data?.product;
+  const lastViewedSlug = useRef<string | null>(null);
+  useEffect(() => {
+    if (!viewedProduct || lastViewedSlug.current === viewedProduct.slug) {
+      return;
+    }
+    lastViewedSlug.current = viewedProduct.slug;
+    trackMetaViewContent(viewedProduct);
+  }, [viewedProduct]);
 
   const reviewMutation = useMutation({
     mutationFn: () =>
@@ -463,8 +648,12 @@ export function ProductPage({ slug }: { slug: string }) {
   }
 
   const { product, reviews, related } = detail.data;
-  const soldOut = product.stock <= 0;
-  const lowStock = !soldOut && product.stock <= 5;
+  const soldOut = !product.unlimitedOrders && product.stock <= 0;
+  const lowStock = !soldOut && !product.unlimitedOrders && product.stock <= 5;
+  // No quantity ceiling for unlimited-orders products.
+  const qtyCap = product.unlimitedOrders
+    ? Number.POSITIVE_INFINITY
+    : product.stock;
   const inWishlist = wishlistIds.includes(product.id);
   // Material/Colour are shown from their own fields below; drop them
   // from the specifications list so they are not repeated.
@@ -486,12 +675,41 @@ export function ProductPage({ slug }: { slug: string }) {
 
       <div className="mt-6 grid gap-10 lg:grid-cols-2 lg:gap-14">
         <div>
-          <div className="overflow-hidden bg-[#f1ede5]">
+          <div className="relative overflow-hidden bg-[#f1ede5]">
             <img
               src={img(product.images[imageIdx])}
-              alt={product.name}
+              alt={`${product.name} — photo ${imageIdx + 1} of ${product.images.length}`}
               className="aspect-square w-full object-contain sm:aspect-[4/5]"
             />
+            {product.images.length > 1 && (
+              <>
+                <button
+                  type="button"
+                  aria-label="Previous photo"
+                  onClick={() =>
+                    setImageIdx(
+                      (i) => (i - 1 + product.images.length) % product.images.length,
+                    )
+                  }
+                  className="absolute left-3 top-1/2 flex h-11 w-11 -translate-y-1/2 items-center justify-center rounded-full bg-white/90 text-[#29251f] shadow-sm transition hover:bg-white"
+                >
+                  <ChevronLeft size={20} />
+                </button>
+                <button
+                  type="button"
+                  aria-label="Next photo"
+                  onClick={() =>
+                    setImageIdx((i) => (i + 1) % product.images.length)
+                  }
+                  className="absolute right-3 top-1/2 flex h-11 w-11 -translate-y-1/2 items-center justify-center rounded-full bg-white/90 text-[#29251f] shadow-sm transition hover:bg-white"
+                >
+                  <ChevronRight size={20} />
+                </button>
+                <span className="absolute bottom-3 right-3 bg-[#29251f]/80 px-2.5 py-1 text-[11px] font-semibold tracking-[0.1em] text-[#faf8f4]">
+                  {imageIdx + 1} / {product.images.length}
+                </span>
+              </>
+            )}
           </div>
           {product.images.length > 1 && (
             <div className="mt-3 flex gap-3">
@@ -550,6 +768,12 @@ export function ProductPage({ slug }: { slug: string }) {
               </span>
             )}
           </p>
+          <p className="mt-2 flex items-center gap-2 text-sm text-[#5c554b]">
+            <Banknote size={16} className="shrink-0 text-[#a98850]" />
+            {product.paymentOption === "advance"
+              ? "Advance payment — payment is taken first, before dispatch. Cash on Delivery is not available for this piece."
+              : "Cash on Delivery — pay in cash when your order arrives."}
+          </p>
 
           <div className="mt-6 flex items-stretch gap-3">
             <div className="flex items-center border border-[#e8e2d8] bg-white">
@@ -562,14 +786,14 @@ export function ProductPage({ slug }: { slug: string }) {
               >
                 <Minus size={15} />
               </button>
-              <span aria-live="polite" className="w-8 text-center text-sm font-medium">
+              <span aria-live="polite" className="min-w-8 px-1 text-center text-sm font-medium">
                 {qty}
               </span>
               <button
                 type="button"
                 aria-label="Increase quantity"
-                disabled={soldOut || qty >= product.stock}
-                onClick={() => setQtyLocal((q) => Math.min(product.stock || 1, q + 1))}
+                disabled={soldOut || qty >= qtyCap}
+                onClick={() => setQtyLocal((q) => Math.min(qtyCap || 1, q + 1))}
                 className="flex h-full w-11 items-center justify-center disabled:cursor-not-allowed disabled:opacity-35"
               >
                 <Plus size={15} />
@@ -579,7 +803,12 @@ export function ProductPage({ slug }: { slug: string }) {
             <button
               type="button"
               disabled={soldOut}
-              onClick={() => addToCart(product.id, qty, product.stock)}
+              onClick={() => addToCart(
+                  product.id,
+                  qty,
+                  product.unlimitedOrders ? undefined : product.stock,
+                  product,
+                )}
               className="inline-flex min-w-0 flex-1 items-center justify-center gap-2 bg-[#29251f] px-3 py-3.5 text-[11px] font-semibold uppercase tracking-[0.14em] text-[#faf8f4] transition hover:bg-[#c5a46d] disabled:cursor-not-allowed disabled:bg-[#d8d0c0] sm:px-6 sm:tracking-[0.2em]"
             >
               <ShoppingBag size={16} /> {soldOut ? "Out of Stock" : "Add to Bag"}
@@ -598,14 +827,21 @@ export function ProductPage({ slug }: { slug: string }) {
             type="button"
             disabled={soldOut}
             onClick={() => {
-              addToCart(product.id, qty, product.stock);
-              navigate({ name: "checkout" });
+              addToCart(
+                  product.id,
+                  qty,
+                  product.unlimitedOrders ? undefined : product.stock,
+                  product,
+                );
+              // Orders need an account: guests sign in / create
+              // theirs first and land back on checkout.
+              goToCheckout();
             }}
             className="mt-3 inline-flex w-full items-center justify-center gap-2 bg-[#c5a46d] px-3 py-3.5 text-[11px] font-semibold uppercase tracking-[0.14em] text-white transition hover:bg-[#a98850] disabled:cursor-not-allowed disabled:bg-[#d8d0c0] sm:px-6 sm:tracking-[0.2em]"
           >
-            <Zap size={15} /> {soldOut ? "Out of Stock" : "Buy Now — Cash on Delivery"}
+            <Zap size={15} /> {soldOut ? "Out of Stock" : product.paymentOption === "advance" ? "Buy Now — Advance Payment" : "Buy Now — Cash on Delivery"}
           </button>
-          {!soldOut && qty >= product.stock && (
+          {!soldOut && !product.unlimitedOrders && qty >= product.stock && (
             <p role="status" className="mt-2 text-xs text-[#9c3d2e]">
               You have selected all {product.stock} in stock — the + button
               unlocks again if stock is added.
@@ -794,6 +1030,10 @@ export function useCartProducts() {
     queryKey: ["cart-products", ids],
     queryFn: () => api.getProductsByIds({ ids }),
     enabled: ids.length > 0,
+    // Cart/checkout stock must be live, never a cached snapshot:
+    // always re-read when the bag page or checkout opens.
+    staleTime: 0,
+    refetchOnMount: "always",
   });
   const byId = useMemo(() => {
     const map = new Map<number, Product>();
@@ -809,5 +1049,10 @@ export function useCartProducts() {
     (sum, x) => sum + effectivePrice(x.product) * x.line.qty,
     0,
   );
-  return { lines, subtotal, isPending: query.isPending && ids.length > 0 };
+  return {
+    lines,
+    subtotal,
+    isPending: query.isPending && ids.length > 0,
+    refetch: query.refetch,
+  };
 }

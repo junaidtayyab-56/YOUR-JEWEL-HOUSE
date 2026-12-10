@@ -18,6 +18,14 @@ Storage) with Row Level Security is the backend.
   coming soon until a provider is connected), Order Confirmation,
   Customer Account (profile, orders, addresses, change password),
   About / Contact / FAQs / Shipping / Returns / Privacy / Terms.
+- **Accounts & ordering** — browsing and the bag work as a guest,
+  but placing an order requires a customer account: at checkout the
+  customer creates their account or signs in first (bag stays
+  saved) and lands back on checkout. Once the account is made the
+  session persists on that device — no re-login unless they sign
+  out. Enforced in the UI, in `placeOrder`, and inside Supabase's
+  `place_order` (`ACCOUNT_REQUIRED` for anon callers; the order is
+  recorded for `auth.uid()`).
 - **Automatic Stock Management** — quantity is capped at available
   stock everywhere (product cards, product pages, cart, checkout):
   the + button disables at the limit, stock 0 shows "Out of Stock"
@@ -44,6 +52,10 @@ Storage) with Row Level Security is the backend.
 - **Supabase backend** — 14 tables (+ `contact_messages`), RLS
   policies, storage buckets, and the seed catalogue (7 categories,
   16 products, WELCOME10 coupon) in `supabase/setup.sql`.
+- **Meta Pixel (Meta Ads)** — pixel `1147282478088783` ("YOUR JEWEL
+  HOUSE") on the live store domain, firing PageView, ViewContent,
+  AddToCart, InitiateCheckout and Purchase (PKR values, product
+  slugs as content IDs). See "Meta Pixel" below.
 
 ## Tech stack
 
@@ -63,6 +75,8 @@ supabase/setup.sql          One-time schema + RLS + buckets + seed
 supabase/config.toml        notify-admin function settings (verify_jwt off)
 supabase/functions/notify-admin/index.ts
                             Order/message email notifications via Resend
+supabase/functions/store-assistant/index.ts
+                            Optional AI chat (Gemini) for the store assistant
 src/
   main.tsx                  React root: QueryClient + BrowserRouter
   App.tsx                   Shell + URL ↔ route sync (React Router)
@@ -71,6 +85,7 @@ src/
   fields.ts                 Form-field constraints mirroring validation
   images.ts                 Image-key → bundled photography map
   components.tsx            Header, Footer, ProductCard, shared UI
+  metaPixel.ts              Meta Pixel base code + standard events
   context/store.tsx         Store context: routing state, session, cart, wishlist
   hooks/useDebouncedValue.ts
   lib/
@@ -173,6 +188,48 @@ profile through [Resend](https://resend.com). One-time setup:
    verify a domain in Resend and set the `NOTIFY_FROM_EMAIL` secret.
 5. Admin → Settings → **Email notifications** shows the setup status
    and has a **Send test email** button.
+
+### AI store assistant (chat bot)
+
+The floating **Ask Assistant** chat answers customer questions
+(products, prices, delivery, Cash on Delivery / advance payment,
+coupons) and suggests matching pieces, in English or Roman Urdu. It
+works out of the box from the live catalogue, settings and coupons.
+For full AI answers, optionally:
+
+1. Deploy `supabase/functions/store-assistant/index.ts` as an Edge
+   Function named `store-assistant` with "Verify JWT" **off**
+   (`supabase functions deploy store-assistant --no-verify-jwt`).
+2. In Supabase → Edge Functions → **Secrets**, add `GEMINI_API_KEY` =
+   a Google AI Studio API key. The key lives only in that secret —
+   never in this repo or the app code.
+
+The function re-reads the live catalogue on every message and answers
+only from those facts; suggested products are validated against the
+published catalogue. Without the function/key, the chat automatically
+uses its built-in grounded answers from the same live data.
+
+### Meta Pixel (Meta Ads)
+
+Pixel ID `1147282478088783` ("YOUR JEWEL HOUSE", created in Meta
+Events Manager for https://your-jewel-house.vercel.app) is installed
+in `src/metaPixel.ts`. It fires the standard events:
+
+- **PageView** — every storefront page, including in-app navigation
+- **ViewContent** — product pages (slug, name, category, PKR price)
+- **AddToCart** — pieces actually added to the bag, with quantity/value
+- **InitiateCheckout** — when a signed-in customer reaches checkout
+- **Purchase** — on the order-confirmation screen, once per order,
+  with the saved order total in PKR
+
+The pixel only loads on the live domain
+(`your-jewel-house.vercel.app`) — local development, Vercel previews
+and the Admin Panel never send activity into the ads data. Events
+carry product slugs, quantities and PKR values only; no customer
+name, email, phone or address is sent. If the store moves to a
+custom domain, update `META_PIXEL_HOSTNAME` in `src/metaPixel.ts`.
+After deploying, verify in Meta Events Manager → Test Events by
+browsing the live store.
 
 ## 3. Deploy on Vercel
 

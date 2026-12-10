@@ -8,12 +8,14 @@ AtSign,
 Check,
 ChevronRight,
 ClipboardCheck,
+Gem,
 Heart,
 Home,
 Menu,
 Package,
 Search,
 ShoppingBag,
+Sparkles,
 Star,
 Truck,
 User,
@@ -22,12 +24,14 @@ X,
 import { api } from "./api";
 import { FIELDS } from "./fields";
 import { img } from "./images";
+import type { MetaPixelProduct } from "./metaPixel";
 import {
 effectivePrice,
 formatRs,
 useStore,
 type Order,
 type Product,
+type Route,
 } from "./context/store";
 
 // ------------------------------------------------------------------ atoms
@@ -353,11 +357,14 @@ export function ProductCard({ product }: { product: Product }) {
     productId: number,
     qty?: number,
     maxStock?: number,
+    trackingProduct?: MetaPixelProduct,
   ) => void;
   const inWishlist = wishlistIds.includes(product.id);
-  const soldOut = product.stock <= 0;
+  // Unlimited-orders products (admin option) are never sold out and
+  // never fill the bag: their stock quantity does not limit orders.
+  const soldOut = !product.unlimitedOrders && product.stock <= 0;
   const inBag = cart.find((l) => l.productId === product.id)?.qty ?? 0;
-  const bagFull = !soldOut && inBag >= product.stock;
+  const bagFull = !soldOut && !product.unlimitedOrders && inBag >= product.stock;
   return (
     <article className="group fade-in">
       <div className="relative overflow-hidden bg-[#f1ede5]">
@@ -404,7 +411,14 @@ export function ProductCard({ product }: { product: Product }) {
           <button
             type="button"
             disabled={bagFull}
-            onClick={() => addWithStockCap(product.id, 1, product.stock)}
+            onClick={() =>
+              addWithStockCap(
+                product.id,
+                1,
+                product.unlimitedOrders ? undefined : product.stock,
+                product,
+              )
+            }
             className="absolute inset-x-0 bottom-0 translate-y-0 bg-[#29251f]/90 py-3 text-[11px] font-medium uppercase tracking-[0.2em] text-[#faf8f4] backdrop-blur transition hover:bg-[#29251f] disabled:cursor-not-allowed disabled:bg-[#81796e]/90 sm:translate-y-full sm:group-hover:translate-y-0"
           >
             {bagFull ? `All ${product.stock} in your bag` : "Add to Bag"}
@@ -434,22 +448,31 @@ export function ProductCard({ product }: { product: Product }) {
           className={`mt-1.5 flex items-center gap-1.5 text-xs ${
             soldOut
               ? "font-medium text-[#9c3d2e]"
-              : product.stock <= 5
+              : !product.unlimitedOrders && product.stock <= 5
                 ? "font-semibold text-[#9c3d2e]"
                 : "text-[#4c6b4f]"
           }`}
         >
           <span
             className={`h-1.5 w-1.5 rounded-full ${
-              soldOut ? "bg-[#9c3d2e]" : product.stock <= 5 ? "bg-[#9c3d2e]" : "bg-[#4c6b4f]"
+              soldOut
+                ? "bg-[#9c3d2e]"
+                : !product.unlimitedOrders && product.stock <= 5
+                  ? "bg-[#9c3d2e]"
+                  : "bg-[#4c6b4f]"
             }`}
           />
           {soldOut
             ? "Out of Stock"
-            : product.stock <= 5
+            : !product.unlimitedOrders && product.stock <= 5
               ? `Only ${product.stock} left in stock`
               : "In stock"}
         </span>
+        {product.paymentOption === "advance" && (
+          <span className="mt-1 block text-xs font-medium text-[#a98850]">
+            Advance payment — pay before dispatch
+          </span>
+        )}
       </button>
     </article>
   );
@@ -469,8 +492,21 @@ const NAV: Array<{ label: string; category?: string }> = [
 ];
 
 export function Header() {
-  const { navigate, route, cartCount, wishlistIds, isSignedIn, customer } =
-    useStore();
+  const {
+    navigate,
+    route,
+    cartCount,
+    wishlistIds,
+    isSignedIn,
+    sessionLoading,
+    customer,
+  } = useStore();
+  // The profile icon asks for login only when there is truly no
+  // account session. While the saved session is restoring (and once
+  // it has), it opens the account — a customer who created an
+  // account once does not sign in again on this device.
+  const profileRoute: Route =
+    isSignedIn || sessionLoading ? { name: "account" } : { name: "login" };
   const storefront = useQuery({
     queryKey: ["storefront"],
     queryFn: () => api.getStorefront({}),
@@ -486,6 +522,57 @@ export function Header() {
     setSearchOpen(false);
     navigate({ name: "shop", search: query.trim() || undefined });
   };
+
+  const closeAndNavigate = (next: Route) => {
+    setMenuOpen(false);
+    navigate(next);
+  };
+  const primaryMenuItems = [
+    {
+      label: "Home",
+      active: route.name === "home",
+      onClick: () => closeAndNavigate({ name: "home" }),
+    },
+    ...NAV.map((item) => ({
+      label: item.label,
+      active: route.name === "shop" && route.category === item.category,
+      onClick: () => closeAndNavigate({ name: "shop", category: item.category }),
+    })),
+  ];
+  const secondaryMenuItems = [
+    {
+      label: isSignedIn || sessionLoading ? "My Account" : "Sign In",
+      icon: User,
+      badge: undefined as number | undefined,
+      active:
+        route.name === "account" ||
+        route.name === "login" ||
+        route.name === "register" ||
+        route.name === "forgot" ||
+        route.name === "reset",
+      onClick: () => closeAndNavigate(profileRoute),
+    },
+    {
+      label: "Wishlist",
+      icon: Heart,
+      badge: wishlistIds.length > 0 ? wishlistIds.length : undefined,
+      active: route.name === "wishlist",
+      onClick: () => closeAndNavigate({ name: "wishlist" }),
+    },
+    {
+      label: "Our Story",
+      icon: Sparkles,
+      badge: undefined as number | undefined,
+      active: route.name === "info" && route.page === "about",
+      onClick: () => closeAndNavigate({ name: "info", page: "about" }),
+    },
+  ];
+  const menuItemClass = (active: boolean) =>
+    `group flex min-h-11 w-full items-center gap-3 rounded-[4px] px-3.5 py-2.5 text-left transition duration-200 ${
+      active
+        ? "bg-[#efe0c6] text-[#5f4630] shadow-[inset_0_0_0_1px_#d8bf96]"
+        : "text-[#29251f] hover:translate-x-0.5 hover:bg-white/75"
+    }`;
 
   return (
     <header className="sticky top-0 z-40">
@@ -540,10 +627,16 @@ export function Header() {
           <div className="flex items-center gap-1 sm:gap-2">
             <button
               type="button"
-              aria-label={isSignedIn ? `Account of ${customer?.fullName ?? ""}` : "Sign in"}
+              aria-label={
+                isSignedIn
+                  ? `Account of ${customer?.fullName ?? ""}`
+                  : sessionLoading
+                    ? "My account"
+                    : "Sign in"
+              }
               onClick={() => {
                 setMenuOpen(false);
-                navigate(isSignedIn ? { name: "account" } : { name: "login" });
+                navigate(profileRoute);
               }}
               className="flex h-10 w-10 items-center justify-center"
             >
@@ -632,86 +725,133 @@ export function Header() {
       </div>
 
       {menuOpen && (
-        <div className="fixed inset-0 z-50 lg:hidden">
+        <div
+          className="fixed inset-0 z-[70] lg:hidden"
+          role="dialog"
+          aria-modal="true"
+          aria-label="Store menu"
+        >
           <div
-            className="absolute inset-0 bg-[#29251f]/40"
+            aria-hidden
+            className="sidebar-backdrop absolute inset-0 bg-[#29251f]/45 backdrop-blur-[2px]"
             onClick={() => setMenuOpen(false)}
           />
-          <div className="absolute inset-y-0 left-0 flex w-[84%] max-w-xs flex-col overflow-y-auto bg-[#faf8f4] pt-44 shadow-xl">
-            <div className="flex items-center justify-between border-b border-[#e8e2d8] px-5 py-4 pt-safe">
-              <span className="font-display text-lg font-semibold uppercase tracking-[0.16em]">
-                Menu
-              </span>
-              <button
-                type="button"
-                aria-label="Close menu"
-                onClick={() => setMenuOpen(false)}
-                className="flex h-10 w-10 items-center justify-center"
-              >
-                <X size={20} />
-              </button>
-            </div>
-            <nav aria-label="Mobile" className="flex flex-col px-5 py-4">
-              <button
-                type="button"
-                onClick={() => {
-                  setMenuOpen(false);
-                  navigate({ name: "home" });
-                }}
-                className="flex items-center justify-between border-b border-[#f1ede5] py-3.5 text-left text-sm uppercase tracking-[0.18em]"
-              >
-                Home
-                <ChevronRight size={15} className="text-[#c5a46d]" />
-              </button>
-              {NAV.map((item) => (
+          <aside className="sidebar-drawer store-sidebar-surface absolute inset-y-0 left-0 flex w-[88%] max-w-[340px] flex-col overflow-hidden border-r border-[#e2d3b8] shadow-[24px_0_60px_rgba(57,45,41,0.22)]">
+            <div className="px-5 pb-4 pt-safe">
+              <div className="flex items-start justify-between gap-4 pt-4">
                 <button
-                  key={item.label}
                   type="button"
-                  onClick={() => {
-                    setMenuOpen(false);
-                    navigate({ name: "shop", category: item.category });
-                  }}
-                  className="flex items-center justify-between border-b border-[#f1ede5] py-3.5 text-left text-sm uppercase tracking-[0.18em]"
+                  aria-label="YOUR JEWEL HOUSE — home"
+                  onClick={() => closeAndNavigate({ name: "home" })}
+                  className="min-w-0 text-left"
                 >
-                  {item.label}
-                  <ChevronRight size={15} className="text-[#c5a46d]" />
+                  <span className="font-display block whitespace-nowrap text-[18px] font-semibold uppercase leading-none tracking-[0.08em]">
+                    <BrandName name={settings["store_name"] ?? "YOUR JEWEL HOUSE"} />
+                  </span>
+                  <span className="mt-2 block text-[9px] font-medium uppercase tracking-[0.34em] text-[#a98850]">
+                    Fine Artificial Jewellery
+                  </span>
                 </button>
-              ))}
-              <button
-                type="button"
-                onClick={() => {
-                  setMenuOpen(false);
-                  navigate(isSignedIn ? { name: "account" } : { name: "login" });
-                }}
-                className="flex items-center justify-between border-b border-[#f1ede5] py-3.5 text-left text-sm uppercase tracking-[0.18em]"
-              >
-                {isSignedIn ? "My Account" : "Sign In"}
-                <ChevronRight size={15} className="text-[#c5a46d]" />
-              </button>
-              <button
-                type="button"
-                onClick={() => {
-                  setMenuOpen(false);
-                  navigate({ name: "wishlist" });
-                }}
-                className="flex items-center justify-between border-b border-[#f1ede5] py-3.5 text-left text-sm uppercase tracking-[0.18em]"
-              >
-                Wishlist
-                <ChevronRight size={15} className="text-[#c5a46d]" />
-              </button>
-              <button
-                type="button"
-                onClick={() => {
-                  setMenuOpen(false);
-                  navigate({ name: "info", page: "about" });
-                }}
-                className="flex items-center justify-between py-3.5 text-left text-sm uppercase tracking-[0.18em]"
-              >
-                Our Story
-                <ChevronRight size={15} className="text-[#c5a46d]" />
-              </button>
+                <button
+                  type="button"
+                  aria-label="Close menu"
+                  onClick={() => setMenuOpen(false)}
+                  className="flex h-11 w-11 shrink-0 items-center justify-center rounded-full border border-[#e2d3b8] bg-white/75 text-[#29251f] shadow-sm transition hover:bg-white"
+                >
+                  <X size={20} />
+                </button>
+              </div>
+              <div aria-hidden className="mt-4 flex items-center gap-3">
+                <span className="h-px flex-1 bg-[#d8bf96]" />
+                <span className="h-2 w-2 rotate-45 bg-[#c5a46d]" />
+                <span className="h-px flex-1 bg-[#d8bf96]" />
+              </div>
+            </div>
+
+            <nav aria-label="Mobile" className="min-h-0 flex-1 overflow-y-auto px-4 pb-4">
+              <p className="flex items-center gap-2 px-2 text-[10px] font-semibold uppercase tracking-[0.28em] text-[#a98850]">
+                <Gem size={14} aria-hidden />
+                Shop the collection
+              </p>
+              <div className="mt-2.5 space-y-0.5">
+                {primaryMenuItems.map((item) => (
+                  <button
+                    key={item.label}
+                    type="button"
+                    aria-current={item.active ? "page" : undefined}
+                    onClick={item.onClick}
+                    className={menuItemClass(item.active)}
+                  >
+                    <span
+                      aria-hidden
+                      className={`h-1.5 w-1.5 shrink-0 rotate-45 ${
+                        item.active ? "bg-[#a98850]" : "border border-[#c5a46d] bg-white/70"
+                      }`}
+                    />
+                    <span className="flex-1 text-[13px] font-medium uppercase tracking-[0.18em]">
+                      {item.label}
+                    </span>
+                    <ChevronRight
+                      size={16}
+                      aria-hidden
+                      className={item.active ? "text-[#a98850]" : "text-[#c5a46d]"}
+                    />
+                  </button>
+                ))}
+              </div>
+
+              <p className="mt-5 px-2 text-[10px] font-semibold uppercase tracking-[0.28em] text-[#a98850]">
+                Account &amp; more
+              </p>
+              <div className="mt-2.5 space-y-0.5">
+                {secondaryMenuItems.map((item) => (
+                  <button
+                    key={item.label}
+                    type="button"
+                    aria-current={item.active ? "page" : undefined}
+                    onClick={item.onClick}
+                    className={menuItemClass(item.active)}
+                  >
+                    <span
+                      aria-hidden
+                      className={`flex h-8 w-8 shrink-0 items-center justify-center rounded-full ${
+                        item.active
+                          ? "bg-white/80 text-[#a98850]"
+                          : "bg-white/65 text-[#81796e]"
+                      }`}
+                    >
+                      <item.icon size={17} />
+                    </span>
+                    <span className="flex-1 text-[13px] font-medium uppercase tracking-[0.18em]">
+                      {item.label}
+                    </span>
+                    {item.badge != null && (
+                      <span className="flex h-5 min-w-5 items-center justify-center rounded-full bg-[#c5a46d] px-1.5 text-[11px] font-semibold text-white">
+                        {item.badge}
+                      </span>
+                    )}
+                    <ChevronRight size={16} aria-hidden className="text-[#c5a46d]" />
+                  </button>
+                ))}
+              </div>
             </nav>
-          </div>
+
+            <div className="border-t border-[#e2d3b8] bg-white/45 px-5 pt-3 pb-safe">
+              <div className="flex items-start gap-3 pb-3">
+                <span className="flex h-9 w-9 shrink-0 items-center justify-center rounded-full bg-[#efe0c6] text-[#a98850]">
+                  <Truck size={17} aria-hidden />
+                </span>
+                <span>
+                  <span className="block text-[12px] font-semibold uppercase tracking-[0.16em] text-[#29251f]">
+                    COD & Advance Payment
+                  </span>
+                  <span className="mt-0.5 block text-[13px] font-light leading-snug text-[#81796e]">
+                    As marked on each piece · delivered across Pakistan
+                  </span>
+                </span>
+              </div>
+            </div>
+          </aside>
         </div>
       )}
     </header>
