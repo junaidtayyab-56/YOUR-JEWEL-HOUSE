@@ -1,0 +1,7 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 120 120" role="img" aria-label="YOUR JEWEL HOUSE">
+  <title>YOUR JEWEL HOUSE</title>
+  <circle cx="60" cy="60" r="56" fill="none" stroke="#C19A55" stroke-width="2.5"/>
+  <circle cx="60" cy="60" r="48.5" fill="none" stroke="#702F43" stroke-width="1.5"/>
+  <rect x="55" y="13" width="10" height="10" transform="rotate(45 60 18)" fill="#C5A46D"/>
+  <text x="60" y="80" text-anchor="middle" font-family="'Cormorant Garamond','Playfair Display',Georgia,serif" font-size="46" font-weight="600" letter-spacing="1"><tspan fill="#C19A55">Y</tspan><tspan fill="#702F43">J</tspan></text>
+</svg>

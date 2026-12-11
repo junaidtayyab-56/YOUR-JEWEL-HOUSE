@@ -3077,6 +3077,9 @@ export const api = {
       "hero_image_key", "hero_image_source", "hero_visible", "hero_eyebrow",
       "hero_title_top", "hero_title_accent", "hero_subtitle",
       "hero_caption_kicker", "hero_caption",
+      // Logo (Admin -> Homepage -> Logo). logo_image_url is likewise
+      // only set by adminUploadLogoImage, never by a settings form.
+      "logo_source", "logo_image_key",
     ];
     const rows = Object.entries(args.settings)
       .filter(([k]) => allowed.includes(k))
@@ -3251,6 +3254,59 @@ export const api = {
     }
     return { url, blobKey: path };
   },
+
+  // Uploads the admin's own logo to the public brand-assets bucket
+  // and applies it as the website logo straight away (Admin ->
+  // Homepage -> Logo). Removing it there returns to the default
+  // YJ Monogram Seal lockup. SVG is accepted for logos.
+  async adminUploadLogoImage(args: {
+    token: string;
+    dataBase64: string;
+    mimeType: string;
+  }): Promise<ApiResponses["adminUploadLogoImage"]> {
+    void args.token;
+    await requireAdminProfile();
+    const allowedTypes: Record<string, string> = {
+      "image/jpeg": "jpg",
+      "image/png": "png",
+      "image/webp": "webp",
+      "image/gif": "gif",
+      "image/svg+xml": "svg",
+    };
+    const ext = allowedTypes[args.mimeType.toLowerCase()];
+    if (!ext) {
+      throw new Error("Please choose a PNG, JPG, WebP or SVG logo image.");
+    }
+    const bytes = Uint8Array.from(atob(args.dataBase64), (c) => c.charCodeAt(0));
+    if (bytes.length > 5_200_000) {
+      throw new Error("That logo is larger than 5 MB. Please choose a smaller image.");
+    }
+    const before = await loadSettings();
+    const oldUrl = before["logo_image_url"] ?? "";
+    const path = `logo/logo-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}.${ext}`;
+    const { error: uploadError } = await supabase.storage
+      .from("brand-assets")
+      .upload(path, bytes, { contentType: args.mimeType, upsert: false });
+    if (uploadError) throw new Error(uploadError.message);
+    const url = supabase.storage.from("brand-assets").getPublicUrl(path).data.publicUrl;
+    const { error } = await supabase.from("site_settings").upsert(
+      [
+        { key: "logo_source", value: "upload" },
+        { key: "logo_image_url", value: url },
+      ],
+      { onConflict: "key" },
+    );
+    if (error) throw new Error(error.message);
+    const marker = "/brand-assets/";
+    const i = oldUrl.indexOf(marker);
+    if (i >= 0) {
+      const oldPath = decodeURIComponent(oldUrl.slice(i + marker.length));
+      if (oldPath && oldPath !== path) {
+        await supabase.storage.from("brand-assets").remove([oldPath]).catch(() => undefined);
+      }
+    }
+    return { url, blobKey: path };
+  },
 };
 
 // ------------------------------------------------------------ response registry
@@ -3346,6 +3402,7 @@ export interface ApiResponses {
   };
   adminSendTestNotification: { sent: boolean; message: string };
   adminUploadHeroImage: { url: string; blobKey: string };
+  adminUploadLogoImage: { url: string; blobKey: string };
   adminUploadProductImage: { url: string; blobKey: string };
   seedCatalog: { seeded: boolean; products: number };
 }

@@ -1,5 +1,8 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">
-  <rect width="64" height="64" fill="#29251f"/>
-  <path d="M32 12 L50 30 L32 52 L14 30 Z" fill="none" stroke="#c5a46d" stroke-width="3"/>
-  <path d="M14 30 H50 M32 12 L24 30 L32 52 L40 30 L32 12" fill="none" stroke="#c5a46d" stroke-width="2"/>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" role="img" aria-label="YOUR JEWEL HOUSE">
+  <title>YOUR JEWEL HOUSE</title>
+  <rect width="64" height="64" rx="14" fill="#392D29"/>
+  <circle cx="32" cy="32" r="24" fill="none" stroke="#C5A46D" stroke-width="2"/>
+  <circle cx="32" cy="32" r="20" fill="none" stroke="#FAF8F4" stroke-width="1" opacity="0.65"/>
+  <rect x="29.5" y="8.5" width="5" height="5" transform="rotate(45 32 11)" fill="#C5A46D"/>
+  <text x="32" y="41" text-anchor="middle" font-family="'Cormorant Garamond','Playfair Display',Georgia,serif" font-size="21" font-weight="600"><tspan fill="#C19A55">Y</tspan><tspan fill="#FAF8F4">J</tspan></text>
 </svg>

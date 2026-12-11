@@ -1,7 +1,7 @@
 // Shared building blocks: header, footer, product card, rating stars,
 // newsletter form and small UI atoms used across the store.
 
-import { useState, type FormEvent, type ReactNode } from "react";
+import { useEffect, useState, type FormEvent, type ReactNode } from "react";
 import { useMutation, useQuery } from "@tanstack/react-query";
 import {
 AtSign,
@@ -23,7 +23,7 @@ X,
 } from "lucide-react";
 import { api } from "./api";
 import { FIELDS } from "./fields";
-import { img } from "./images";
+import { IMAGES, img } from "./images";
 import type { MetaPixelProduct } from "./metaPixel";
 import {
 effectivePrice,
@@ -348,6 +348,37 @@ export function BrandName({
   );
 }
 
+// Option 2 logo — YJ Monogram Seal: thin double ring (gold outer,
+// burgundy inner), "YJ" (Y gold, J burgundy) topped by a small gold
+// diamond. Sits left of the wordmark in the header lockup; the same
+// artwork ships as public/logo-mark.svg / public/logo.svg.
+export function LogoMark({ className = "" }: { className?: string }) {
+  return (
+    <svg
+      viewBox="0 0 120 120"
+      aria-hidden="true"
+      focusable="false"
+      className={className}
+    >
+      <circle cx="60" cy="60" r="56" fill="none" stroke="#C19A55" strokeWidth="3" />
+      <circle cx="60" cy="60" r="48.5" fill="none" stroke="#702F43" strokeWidth="1.8" />
+      <rect x="55" y="13" width="10" height="10" transform="rotate(45 60 18)" fill="#C5A46D" />
+      <text
+        x="60"
+        y="80"
+        textAnchor="middle"
+        fontSize="46"
+        fontWeight="600"
+        letterSpacing="1"
+        className="font-display"
+      >
+        <tspan fill="#C19A55">Y</tspan>
+        <tspan fill="#702F43">J</tspan>
+      </text>
+    </svg>
+  );
+}
+
 export function ProductCard({ product }: { product: Product }) {
   const { navigate, addToCart, wishlistIds, toggleWishlist, cart } = useStore();
   // The store add accepts an optional stock ceiling as its third
@@ -512,6 +543,46 @@ export function Header() {
     queryFn: () => api.getStorefront({}),
   });
   const settings = storefront.data?.settings ?? {};
+  // Custom logo (Admin → Homepage → Logo): an uploaded logo or a
+  // library picture replaces the default YJ seal + wordmark lockup.
+  // Until settings have settled we render neither — an empty brand
+  // slot of the same height — so a custom logo never flashes the
+  // default first (same no-flash rule as the hero picture).
+  const logoSettled = storefront.isSuccess || storefront.isError;
+  const customLogoSrc =
+    settings["logo_source"] === "upload"
+      ? settings["logo_image_url"] || ""
+      : settings["logo_source"] === "library" &&
+          settings["logo_image_key"] &&
+          IMAGES[settings["logo_image_key"]]
+        ? IMAGES[settings["logo_image_key"]]
+        : "";
+  const [logoLoadedSrc, setLogoLoadedSrc] = useState("");
+  const [logoFailedSrc, setLogoFailedSrc] = useState("");
+  useEffect(() => {
+    if (!customLogoSrc) return;
+    let cancelled = false;
+    const probe = new Image();
+    probe.onload = () => { if (!cancelled) setLogoLoadedSrc(customLogoSrc); };
+    probe.onerror = () => { if (!cancelled) setLogoFailedSrc(customLogoSrc); };
+    probe.src = customLogoSrc;
+    if (probe.complete && probe.naturalWidth > 0) setLogoLoadedSrc(customLogoSrc);
+    return () => { cancelled = true; };
+  }, [customLogoSrc]);
+  const showCustomLogo =
+    Boolean(customLogoSrc) && logoLoadedSrc === customLogoSrc;
+  const logoPending =
+    !logoSettled ||
+    (Boolean(customLogoSrc) &&
+      !showCustomLogo &&
+      logoFailedSrc !== customLogoSrc);
+  // Favicon follows the custom logo; removing it in Admin restores
+  // the default YJ favicon.
+  useEffect(() => {
+    if (!logoSettled) return;
+    const link = document.querySelector<HTMLLinkElement>('link[rel="icon"]');
+    if (link) link.href = showCustomLogo ? customLogoSrc : "/favicon.svg";
+  }, [logoSettled, showCustomLogo, customLogoSrc]);
   const [menuOpen, setMenuOpen] = useState(false);
   const [searchOpen, setSearchOpen] = useState(false);
   const [query, setQuery] = useState("");
@@ -613,15 +684,30 @@ export function Header() {
               setMenuOpen(false);
               navigate({ name: "home" });
             }}
-            className="min-w-0 cursor-pointer px-1 text-center"
+            className="flex min-w-0 cursor-pointer items-center gap-1.5 px-1 min-[420px]:gap-2.5 sm:gap-3"
             aria-label="YOUR JEWEL HOUSE — home"
           >
-            <span className="font-display block whitespace-nowrap text-[13px] font-semibold uppercase leading-none tracking-[0.06em] min-[360px]:text-[15px] min-[360px]:tracking-[0.1em] min-[420px]:text-[19px] min-[420px]:tracking-[0.16em] sm:text-2xl sm:tracking-[0.18em]">
-              <BrandName name={settings["store_name"] ?? "YOUR JEWEL HOUSE"} />
-            </span>
-            <span className="mt-1 hidden whitespace-nowrap text-[9px] uppercase tracking-[0.42em] text-[#a98850] min-[520px]:block">
-              Fine Artificial Jewellery
-            </span>
+            {logoPending ? (
+              <span aria-hidden className="block h-7 min-[420px]:h-10 sm:h-12" />
+            ) : showCustomLogo ? (
+              <img
+                src={customLogoSrc}
+                alt={settings["store_name"] ?? "YOUR JEWEL HOUSE"}
+                className="h-9 w-auto max-w-[46vw] shrink-0 object-contain min-[420px]:h-11 sm:h-14 sm:max-w-[320px]"
+              />
+            ) : (
+              <>
+                <LogoMark className="h-7 w-7 shrink-0 min-[360px]:h-8 min-[360px]:w-8 min-[420px]:h-10 min-[420px]:w-10 sm:h-12 sm:w-12" />
+                <span className="min-w-0 text-left">
+                  <span className="font-display block whitespace-nowrap text-[11px] font-semibold uppercase leading-none tracking-[0.05em] min-[360px]:text-[13px] min-[360px]:tracking-[0.08em] min-[420px]:text-[17px] min-[420px]:tracking-[0.14em] sm:text-2xl sm:tracking-[0.18em]">
+                    <BrandName name={settings["store_name"] ?? "YOUR JEWEL HOUSE"} />
+                  </span>
+                  <span className="mt-1 hidden whitespace-nowrap text-[9px] uppercase tracking-[0.42em] text-[#a98850] min-[520px]:block">
+                    Fine Artificial Jewellery
+                  </span>
+                </span>
+              </>
+            )}
           </button>
 
           <div className="flex items-center gap-1 sm:gap-2">
@@ -743,14 +829,27 @@ export function Header() {
                   type="button"
                   aria-label="YOUR JEWEL HOUSE — home"
                   onClick={() => closeAndNavigate({ name: "home" })}
-                  className="min-w-0 text-left"
+                  className="flex min-w-0 items-center gap-2.5 text-left"
                 >
-                  <span className="font-display block whitespace-nowrap text-[18px] font-semibold uppercase leading-none tracking-[0.08em]">
-                    <BrandName name={settings["store_name"] ?? "YOUR JEWEL HOUSE"} />
-                  </span>
-                  <span className="mt-2 block text-[9px] font-medium uppercase tracking-[0.34em] text-[#a98850]">
-                    Fine Artificial Jewellery
-                  </span>
+                  {showCustomLogo ? (
+                    <img
+                      src={customLogoSrc}
+                      alt={settings["store_name"] ?? "YOUR JEWEL HOUSE"}
+                      className="h-11 w-auto max-w-[220px] shrink-0 object-contain"
+                    />
+                  ) : (
+                    <>
+                      <LogoMark className="h-10 w-10 shrink-0" />
+                      <span className="min-w-0">
+                        <span className="font-display block whitespace-nowrap text-[16px] font-semibold uppercase leading-none tracking-[0.08em]">
+                          <BrandName name={settings["store_name"] ?? "YOUR JEWEL HOUSE"} />
+                        </span>
+                        <span className="mt-2 block text-[9px] font-medium uppercase tracking-[0.34em] text-[#a98850]">
+                          Fine Artificial Jewellery
+                        </span>
+                      </span>
+                    </>
+                  )}
                 </button>
                 <button
                   type="button"

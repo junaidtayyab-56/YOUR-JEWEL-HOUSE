@@ -1,0 +1,13 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 680 140" role="img" aria-label="YOUR JEWEL HOUSE — Fine Artificial Jewellery">
+  <title>YOUR JEWEL HOUSE</title>
+  <g transform="translate(10 10)">
+  <circle cx="60" cy="60" r="56" fill="none" stroke="#C19A55" stroke-width="2.5"/>
+  <circle cx="60" cy="60" r="48.5" fill="none" stroke="#702F43" stroke-width="1.5"/>
+  <rect x="55" y="13" width="10" height="10" transform="rotate(45 60 18)" fill="#C5A46D"/>
+  <text x="60" y="80" text-anchor="middle" font-family="'Cormorant Garamond','Playfair Display',Georgia,serif" font-size="46" font-weight="600" letter-spacing="1"><tspan fill="#C19A55">Y</tspan><tspan fill="#702F43">J</tspan></text>
+  </g>
+  <text x="152" y="70" font-family="'Cormorant Garamond','Playfair Display',Georgia,serif" font-size="43" font-weight="600" letter-spacing="5"><tspan fill="#C19A55">YOUR</tspan><tspan dx="14" fill="#702F43">JEWEL</tspan><tspan dx="14" fill="#392D29">HOUSE</tspan></text>
+  <line x1="154" y1="88" x2="392" y2="88" stroke="#C5A46D" stroke-width="1.5"/>
+  <rect x="404" y="83" width="10" height="10" transform="rotate(45 409 88)" fill="#C5A46D"/>
+  <text x="154" y="116" font-family="'Cormorant Garamond','Playfair Display',Georgia,serif" font-size="16" font-weight="500" letter-spacing="7" fill="#A98850">FINE ARTIFICIAL JEWELLERY</text>
+</svg>

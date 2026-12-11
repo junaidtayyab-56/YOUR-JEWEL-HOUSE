@@ -37,6 +37,7 @@ import { FIELDS } from "../fields";
 import { IMAGES, img } from "../images";
 import { formatRs, useStore } from "../context/store";
 import { aBtn, aBtnGhost, aInput, aLabel, AError, orderStatusStyle } from "./AdminShared";
+import { LogoMark } from "../components";
 
 type AdminProduct = ApiResponse<typeof api, "adminListProducts">["products"][number];
 type ProductImageRef = AdminProduct["imageRefs"][number];
@@ -1393,6 +1394,9 @@ const HERO_DEFAULTS: Record<string, string> = {
     "Hand-finished artificial jewellery in warm champagne gold — necklaces, earrings, rings and sets designed to be worn, loved and kept. Delivered across Pakistan, payable on delivery.",
   hero_caption_kicker: "As worn",
   hero_caption: "The Layered Gold Edit",
+  logo_source: "default",
+  logo_image_key: "",
+  logo_image_url: "",
 };
 
 // Large phone photos are shrunk to at most 1920px on the long edge and
@@ -1430,6 +1434,32 @@ async function prepareUploadPhoto(file: File): Promise<File> {
   }
 }
 
+// Logos keep their transparency (unlike hero photos): PNG/WebP/SVG
+// go up as picked; only an oversized raster is shrunk, re-encoded
+// as PNG so a transparent background stays transparent.
+async function prepareLogoImage(file: File): Promise<File> {
+  if (file.type === "image/svg+xml" || file.size <= 2_000_000) return file;
+  try {
+    const bitmap = await createImageBitmap(file);
+    const maxEdge = 800;
+    const scale = Math.min(1, maxEdge / Math.max(bitmap.width, bitmap.height));
+    const canvas = document.createElement("canvas");
+    canvas.width = Math.max(1, Math.round(bitmap.width * scale));
+    canvas.height = Math.max(1, Math.round(bitmap.height * scale));
+    const cx = canvas.getContext("2d");
+    if (!cx) { bitmap.close(); return file; }
+    cx.drawImage(bitmap, 0, 0, canvas.width, canvas.height);
+    bitmap.close();
+    const blob = await new Promise<Blob | null>((resolve) =>
+      canvas.toBlob(resolve, "image/png"),
+    );
+    if (!blob) return file;
+    return new File([blob], "logo.png", { type: "image/png" });
+  } catch {
+    return file;
+  }
+}
+
 export function HomepageSection({ token }: { token: string }) {
   const queryClient = useQueryClient();
   const settings = useQuery({
@@ -1455,6 +1485,22 @@ export function HomepageSection({ token }: { token: string }) {
   const heroUploadedUrl = values["hero_image_url"] || "";
   const heroSrc =
     heroSource === "upload" && heroUploadedUrl ? heroUploadedUrl : img(heroKey);
+  // Website logo, same pattern as the hero picture: upload your own,
+  // pick from the library, or remove it to return to the default
+  // YJ Monogram Seal lockup. Every choice applies straight away.
+  const logoSource =
+    values["logo_source"] === "upload" || values["logo_source"] === "library"
+      ? values["logo_source"]
+      : "default";
+  const logoKey = values["logo_image_key"] || "";
+  const logoUploadedUrl = values["logo_image_url"] || "";
+  const logoSrc =
+    logoSource === "upload" && logoUploadedUrl
+      ? logoUploadedUrl
+      : logoSource === "library" && logoKey && IMAGES[logoKey]
+        ? IMAGES[logoKey]
+        : "";
+  const [uploadingLogo, setUploadingLogo] = useState(false);
 
   const invalidateHero = () => {
     void queryClient.invalidateQueries({ queryKey: ["storefront"] });
@@ -1509,6 +1555,45 @@ export function HomepageSection({ token }: { token: string }) {
     }
   };
 
+  const applyLogo = async (partial: Record<string, string>, successMsg: string) => {
+    setError(null);
+    setMsg(null);
+    setForm({ ...values, ...partial });
+    setApplying(true);
+    try {
+      await api.adminUpdateSettings({ token, settings: partial });
+      setMsg(successMsg);
+      invalidateHero();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Could not update the logo.");
+      invalidateHero();
+    } finally {
+      setApplying(false);
+    }
+  };
+
+  const onLogoFile = async (file: File) => {
+    setError(null);
+    setMsg(null);
+    if (!file.type.startsWith("image/")) {
+      setError("Please choose a logo image (PNG, JPG, WebP or SVG).");
+      return;
+    }
+    setUploadingLogo(true);
+    try {
+      const prepared = await prepareLogoImage(file);
+      const { dataBase64, mimeType } = await fileToBase64(prepared);
+      const res = await api.adminUploadLogoImage({ token, dataBase64, mimeType });
+      setForm({ ...values, logo_source: "upload", logo_image_url: res.url });
+      setMsg("Your logo is now on the website header.");
+      invalidateHero();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "That logo could not be uploaded.");
+    } finally {
+      setUploadingLogo(false);
+    }
+  };
+
   const save = useMutation({
     mutationFn: () =>
       api.adminUpdateSettings({
@@ -1547,6 +1632,136 @@ export function HomepageSection({ token }: { token: string }) {
             )}
           </div>
         )}
+        <Panel title="Logo — website header">
+          {settings.isPending ? (
+            <p className="font-light text-[#81796e]">Loading logo settings…</p>
+          ) : (
+            <>
+              <p className="text-sm">
+                <span className="font-light text-[#81796e]">Now showing: </span>
+                <span className="font-medium">
+                  {logoSrc
+                    ? logoSource === "upload"
+                      ? "your uploaded logo"
+                      : `library picture “${logoKey}”`
+                    : "default YJ Monogram Seal logo"}
+                </span>
+              </p>
+              <div className="mt-3 flex items-center gap-4 border border-[#e8e2d8] bg-[#faf8f4] px-4 py-3">
+                {logoSrc ? (
+                  <img src={logoSrc} alt="Current website logo" className="h-12 w-auto max-w-[240px] object-contain" />
+                ) : (
+                  <>
+                    <LogoMark className="h-12 w-12 shrink-0" />
+                    <span className="font-display text-lg font-semibold uppercase tracking-[0.14em]">
+                      <span className="text-[#c19a55]">YOUR</span>{" "}
+                      <span className="text-[#702f43]">JEWEL</span>{" "}
+                      <span className="text-[#392d29]">HOUSE</span>
+                    </span>
+                  </>
+                )}
+              </div>
+              <p className="mt-2 text-xs font-light text-[#81796e]">
+                The logo sits in the website header and mobile menu, and
+                clicking it opens the homepage. Whichever you choose
+                applies straight away.
+              </p>
+              <div className="mt-6">
+                <span className={aLabel}>Option 1 — Upload your own logo</span>
+                {logoUploadedUrl && logoSource !== "upload" && (
+                  <button
+                    type="button"
+                    disabled={applying || uploadingLogo}
+                    onClick={() => void applyLogo({ logo_source: "upload" }, "Your uploaded logo is now on the website header.")}
+                    className="mt-2 block text-[11px] font-semibold uppercase tracking-[0.14em] text-[#a98850] underline underline-offset-4 hover:text-[#29251f] disabled:opacity-50"
+                  >
+                    Use your uploaded logo again
+                  </button>
+                )}
+                <label
+                  htmlFor="logo-file"
+                  className={`mt-3 flex items-center justify-center gap-2 border border-dashed border-[#c5a46d] bg-[#faf6ee] px-4 py-5 text-[11px] font-semibold uppercase tracking-[0.14em] text-[#a98850] transition hover:bg-[#f5edda] ${
+                    uploadingLogo || applying ? "pointer-events-none opacity-50" : "cursor-pointer"
+                  }`}
+                >
+                  <Upload size={15} />
+                  {uploadingLogo ? "Uploading your logo…" : logoUploadedUrl ? "Upload a different logo" : "Upload your own logo"}
+                </label>
+                <input
+                  id="logo-file"
+                  type="file"
+                  accept="image/png,image/jpeg,image/webp,image/gif,image/svg+xml"
+                  className="sr-only"
+                  disabled={uploadingLogo || applying}
+                  onChange={(e) => {
+                    const f = e.target.files?.[0];
+                    if (f) void onLogoFile(f);
+                    e.target.value = "";
+                  }}
+                />
+                <p className="mt-2 text-xs font-light text-[#81796e]">
+                  PNG with a transparent background looks best. JPG, WebP
+                  and SVG also work, and large images are resized
+                  automatically.
+                </p>
+              </div>
+              <div className="mt-6">
+                <span className={aLabel}>Option 2 — Pick from the picture library</span>
+                <div className="mt-2 grid grid-cols-3 gap-2 sm:grid-cols-4">
+                  {IMAGE_KEYS.map((key) => {
+                    const selected = logoSource === "library" && logoKey === key;
+                    return (
+                      <button
+                        key={key}
+                        type="button"
+                        aria-label={`Use ${key} as the logo`}
+                        aria-pressed={selected}
+                        disabled={applying || uploadingLogo}
+                        onClick={() =>
+                          void applyLogo(
+                            { logo_source: "library", logo_image_key: key },
+                            `Library picture “${key}” is now the website logo.`,
+                          )
+                        }
+                        className={`relative overflow-hidden ring-2 ring-offset-2 ring-offset-white ${
+                          selected ? "ring-[#c5a46d]" : "ring-transparent hover:ring-[#e8e2d8]"
+                        }`}
+                      >
+                        <img src={IMAGES[key]} alt="" className="aspect-[4/5] w-full object-cover" />
+                        {selected && (
+                          <span className="absolute right-1.5 top-1.5 flex h-5 w-5 items-center justify-center rounded-full bg-[#c5a46d] text-white">
+                            <CheckCircle2 size={13} />
+                          </span>
+                        )}
+                        <span className="absolute inset-x-0 bottom-0 bg-[#29251f]/70 px-1 py-0.5 text-center text-[9px] uppercase tracking-[0.1em] text-white">
+                          {key}
+                        </span>
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+              {logoSrc && (
+                <div className="mt-5">
+                  <button
+                    type="button"
+                    disabled={applying || uploadingLogo}
+                    onClick={() =>
+                      void applyLogo(
+                        { logo_source: "default" },
+                        "Logo removed — the default YJ Monogram Seal logo is back on the website.",
+                      )
+                    }
+                    className="inline-flex items-center gap-2 border border-[#9c3d2e] px-5 py-3 text-[11px] font-semibold uppercase tracking-[0.16em] text-[#9c3d2e] transition hover:bg-[#faf1ee] disabled:opacity-50"
+                  >
+                    <Trash2 size={14} /> Remove logo — back to default
+                  </button>
+                </div>
+              )}
+            </>
+          )}
+        </Panel>
+
         <Panel title="Hero picture — landing page">
           {settings.isPending ? (
             <p className="font-light text-[#81796e]">Loading homepage settings…</p>
