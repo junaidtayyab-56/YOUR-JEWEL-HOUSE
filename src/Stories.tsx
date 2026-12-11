@@ -376,47 +376,47 @@ export function StoriesSection() {
   return (
     <section aria-label="Stories" className="border-b border-[#e8e2d8] bg-[#faf8f4]/75">
       <div className="mx-auto max-w-7xl px-4 sm:px-6">
-        <ul className="flex gap-4 overflow-x-auto py-5 sm:gap-5 [scrollbar-width:none] [&::-webkit-scrollbar]:hidden">
-          {stories.map((story, i) => {
-            const isSeen = seen.includes(story.id);
-            return (
-              <li key={story.id} className="shrink-0">
-                <button
-                  type="button"
-                  onClick={() => setOpenIndex(i)}
-                  aria-label={`Watch story: ${story.title}`}
-                  className="group flex w-[72px] flex-col items-center gap-1.5 sm:w-20"
+        {(() => {
+          const firstUnseen = stories.findIndex((s) => !seen.includes(s.id));
+          const allSeen = firstUnseen === -1;
+          const cover = stories[allSeen ? 0 : firstUnseen];
+          return (
+            <div className="flex py-5">
+              <button
+                type="button"
+                onClick={() => setOpenIndex(allSeen ? 0 : firstUnseen)}
+                aria-label="Watch stories"
+                className="group flex w-[72px] flex-col items-center gap-1.5 sm:w-20"
+              >
+                <span
+                  className={`rounded-full p-[3px] transition ${
+                    allSeen
+                      ? "bg-[#e6e1d6]"
+                      : "bg-gradient-to-tr from-[#392d29] via-[#702f43] to-[#c19a55]"
+                  }`}
                 >
-                  <span
-                    className={`rounded-full p-[3px] transition ${
-                      isSeen
-                        ? "bg-[#e6e1d6]"
-                        : "bg-gradient-to-tr from-[#392d29] via-[#702f43] to-[#c19a55]"
-                    }`}
-                  >
-                    <span className="relative block rounded-full bg-[#faf8f4] p-[2px]">
-                      <StoryThumb
-                        story={story}
-                        className={`h-14 w-14 transition group-hover:scale-[1.03] sm:h-16 sm:w-16 ${isSeen ? "opacity-55 grayscale-[35%]" : ""}`}
-                      />
-                      {story.mediaType === "video" && (
-                        <span
-                          aria-hidden
-                          className="absolute bottom-0.5 right-0.5 flex h-5 w-5 items-center justify-center rounded-full bg-[#29251f]/85 text-[#faf8f4] ring-2 ring-[#faf8f4]"
-                        >
-                          <Play size={10} className="ml-px" />
-                        </span>
-                      )}
-                    </span>
+                  <span className="relative block rounded-full bg-[#faf8f4] p-[2px]">
+                    <StoryThumb
+                      story={cover}
+                      className={`h-14 w-14 transition group-hover:scale-[1.03] sm:h-16 sm:w-16 ${allSeen ? "opacity-55 grayscale-[35%]" : ""}`}
+                    />
+                    {cover.mediaType === "video" && (
+                      <span
+                        aria-hidden
+                        className="absolute bottom-0.5 right-0.5 flex h-5 w-5 items-center justify-center rounded-full bg-[#29251f]/85 text-[#faf8f4] ring-2 ring-[#faf8f4]"
+                      >
+                        <Play size={10} className="ml-px" />
+                      </span>
+                    )}
                   </span>
-                  <span className={`w-full truncate text-center text-[11px] ${isSeen ? "font-light text-[#a79c8a]" : "font-medium text-[#29251f]"}`}>
-                    {story.title}
-                  </span>
-                </button>
-              </li>
-            );
-          })}
-        </ul>
+                </span>
+                <span className={`w-full truncate text-center text-[11px] ${allSeen ? "font-light text-[#a79c8a]" : "font-medium text-[#29251f]"}`}>
+                  {cover.title}
+                </span>
+              </button>
+            </div>
+          );
+        })()}
       </div>
       {openIndex !== null && (
         <StoryViewer
