@@ -359,16 +359,18 @@ export function StoriesSection() {
   const [seen, setSeen] = useState<number[]>(() => readSeen());
 
   const markSeen = useCallback((id: number) => {
-    setSeen((prev) => {
-      if (prev.includes(id)) return prev;
-      const next = [...prev, id];
-      try {
-        localStorage.setItem(SEEN_KEY, JSON.stringify(next));
-      } catch {
-        // storage unavailable — seen state simply won't persist
-      }
-      return next;
-    });
+    const stored = readSeen();
+    if (stored.includes(id)) {
+      setSeen(stored);
+      return;
+    }
+    const next = [...stored, id];
+    try {
+      localStorage.setItem(SEEN_KEY, JSON.stringify(next));
+    } catch {
+      // storage unavailable — seen state simply won't persist
+    }
+    setSeen(next);
   }, []);
 
   if (stories.length === 0) return null;
