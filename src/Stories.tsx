@@ -388,16 +388,16 @@ export function StoriesSection() {
                   className="group flex w-[72px] flex-col items-center gap-1.5 sm:w-20"
                 >
                   <span
-                    className={`rounded-full p-[2.5px] transition ${
+                    className={`rounded-full p-[3px] transition ${
                       isSeen
-                        ? "bg-[#d8d0c0]"
-                        : "bg-gradient-to-tr from-[#c5a46d] via-[#a98850] to-[#702f43]"
+                        ? "bg-[#e6e1d6]"
+                        : "bg-gradient-to-tr from-[#392d29] via-[#702f43] to-[#c19a55]"
                     }`}
                   >
                     <span className="relative block rounded-full bg-[#faf8f4] p-[2px]">
                       <StoryThumb
                         story={story}
-                        className="h-14 w-14 transition group-hover:scale-[1.03] sm:h-16 sm:w-16"
+                        className={`h-14 w-14 transition group-hover:scale-[1.03] sm:h-16 sm:w-16 ${isSeen ? "opacity-55 grayscale-[35%]" : ""}`}
                       />
                       {story.mediaType === "video" && (
                         <span
@@ -409,7 +409,7 @@ export function StoriesSection() {
                       )}
                     </span>
                   </span>
-                  <span className="w-full truncate text-center text-[11px] font-light text-[#29251f]">
+                  <span className={`w-full truncate text-center text-[11px] ${isSeen ? "font-light text-[#a79c8a]" : "font-medium text-[#29251f]"}`}>
                     {story.title}
                   </span>
                 </button>
